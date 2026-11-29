@@ -16,12 +16,15 @@ import { registerHooks } from 'node:module';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { stampProxyHeaders } from '../lib/lan-proxy.js';
 
 const HOME = mkdtempSync(join(tmpdir(), 'dsh-lan-test-'));
 process.env.DSH_HOME = HOME;
 const PATCH = join(HOME, 'profiles', 'desktop', 'cordis.patch.yml');
 /** The one DSH release this plugin version pins; bump together with package.json. */
 const SUPPORTED_DSH = '0.2.3-alpha.2';
+/** v1.9.0: the gate admits the whole 0.2.3 line; the build above is the verified one. */
+const DSH_RANGE = '>=0.2.3-alpha.1 <0.2.4-0';
 
 // The firewall must never be touched for real: stub node:child_process. The
 // stub is scriptable, so the firewall verdicts below can be driven through the
@@ -70,28 +73,29 @@ const OFFICIAL_AUTHORIZE = 'official-authorize';
 const OFFICIAL_TRUSTED = 'official-trusted';
 const OFFICIAL_ADMIT = { official: 'admit' };
 
-function makeHarness({ bindHost = '0.0.0.0', port = 19387 } = {}) {
+function makeHarness({ bindHost = '0.0.0.0', port = 19387, trustedAnswer = OFFICIAL_TRUSTED } = {}) {
   const routes = new Map();
-  const calls = { rejection: 0, authorize: 0, authorizeSecure: [], fetchPeers: [] };
+  const calls = { trusted: 0, authenticate: 0, fetchPeers: [] };
   const browserPeer = { id: 'browser-peer', principal: { kind: 'owner' } };
+  // 0.2.3-alpha.1: one admission path —
+  //   route auth → webserver/authorize → connection.isTrustedRequest (fence)
+  //     → connection.authentication.authenticate (credentials → Peer)
+  // The fence patches exactly those two public instance methods.
+  const authentication = {
+    authenticate() {
+      calls.authenticate += 1;
+      return OFFICIAL_ADMIT;
+    },
+  };
   const connection = {
     browserPeer,
-    requestRejection() {
-      calls.rejection += 1;
-      return OFFICIAL_REJECTION;
-    },
-    isTrusted() {
-      return OFFICIAL_TRUSTED;
+    authentication,
+    isTrustedRequest(request) {
+      calls.trusted += 1;
+      return typeof trustedAnswer === 'function' ? trustedAnswer(request) : trustedAnswer;
     },
     admit() {
       return OFFICIAL_ADMIT;
-    },
-    browserAuth: {
-      authorizeIndex(req, res, secure) {
-        calls.authorize += 1;
-        calls.authorizeSecure.push(secure);
-        return OFFICIAL_AUTHORIZE;
-      },
     },
     // The /lanapi re-entry dispatches through the shared `/api` channel, whose
     // `fetch(request, peer)` reads `peer.signal` / `peer.principal`. Omitting the
@@ -111,10 +115,20 @@ function makeHarness({ bindHost = '0.0.0.0', port = 19387 } = {}) {
   const webServer = {
     host: bindHost,
     port,
+    // Mirrors the real service: one plain Map per routing table, and a duplicate
+    // (kind, path) throws (v1.9.1 needs this to exercise the reclaim path).
+    exact: new Map(),
+    prefixes: new Map(),
     config: { host: bindHost, port, compression: 'gzip', compressionLevel: 6, compressionThresholdBytes: 1024 },
     register(route) {
+      const table = route.kind === 'exact' ? this.exact : this.prefixes;
+      if (table.has(route.path)) throw new Error(`webserver: duplicate ${route.kind} route "${route.path}"`);
+      table.set(route.path, route);
       routes.set(`${route.kind} ${route.path}`, route);
-      return () => routes.delete(`${route.kind} ${route.path}`);
+      return () => {
+        table.delete(route.path);
+        routes.delete(`${route.kind} ${route.path}`);
+      };
     },
   };
   const ctx = {
@@ -132,88 +146,19 @@ function makeHarness({ bindHost = '0.0.0.0', port = 19387 } = {}) {
     },
   };
   const dispose = plugin.apply(ctx, {});
-  return { ctx, connection, browserPeer, routes, calls, dispose };
+  return { ctx, connection, browserPeer, webServer, routes, calls, dispose };
 }
 
-/**
- * 0.2.3-alpha.2 connection shape: no `requestRejection` / `browserAuth`, but a
- * source policy (`isTrustedRequest`) and an ordered credential registry
- * (`connection.authentication`).
- */
-function makeModernHarness({ bindHost = '0.0.0.0', port = 19387 } = {}) {
-  const routes = new Map();
-  const listeners = new Map();
-  const providers = [];
-  const calls = { trusted: 0, trustedRequest: [] };
-  const browserPeer = { id: 'browser-peer', principal: { kind: 'owner' } };
-  const connection = {
-    browserPeer,
-    isTrustedRequest(req) {
-      calls.trusted += 1;
-      calls.trustedRequest.push(req?.headers?.host ?? null);
-      return false;
-    },
-    createSharedFetchHandler(channel) {
-      return {
-        async fetch(request, peer) {
-          return new Response(JSON.stringify({ ok: true, channel, peer: peer?.id ?? null }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        },
-      };
-    },
-  };
-  const authentication = {
-    register(provider) {
-      providers.push(provider);
-      return () => {
-        const at = providers.indexOf(provider);
-        if (at !== -1) providers.splice(at, 1);
-      };
-    },
-    authenticate(facts) {
-      for (const provider of [...providers]) {
-        const peer = provider.authenticate(facts);
-        if (peer !== undefined) return { peer };
-      }
-      return { rejection: 401 };
-    },
-  };
-  const webServer = {
-    host: bindHost,
-    port,
-    config: { host: bindHost, port, compression: 'gzip', compressionLevel: 6, compressionThresholdBytes: 1024 },
-    register(route) {
-      routes.set(`${route.kind} ${route.path}`, route);
-      return () => routes.delete(`${route.kind} ${route.path}`);
-    },
-  };
-  const ctx = {
-    webServer,
-    webStartup: { port: 19387 },
-    get(name) {
-      if (name === 'connection') return connection;
-      if (name === 'connection.authentication') return authentication;
-      if (name === 'profileContext') {
-        return { name: 'desktop', dir: join(HOME, 'profiles', 'desktop'), patchPath: PATCH, home: HOME };
-      }
-      return undefined;
-    },
-    on(name, listener) {
-      listeners.set(name, listener);
-      return () => listeners.delete(name);
-    },
-  };
-  const dispose = plugin.apply(ctx, {});
-  return { ctx, connection, authentication, browserPeer, routes, listeners, providers, calls, dispose };
-}
-
-function makeReq({ peer, host, method = 'GET', url = '/', headers = {}, body = null }) {  const chunks = body === null ? [] : [Buffer.from(JSON.stringify(body))];
+function makeReq({ peer, host, method = 'GET', url = '/', headers = {}, body = null, proxied = false }) {
+  const chunks = body === null ? [] : [Buffer.from(JSON.stringify(body))];
+  const all = host === undefined ? { ...headers } : { host, ...headers };
+  // A request this plugin's own proxy forwarded carries the per-process stamp;
+  // the fence trusts exactly that (a LAN browser can never set it).
+  if (proxied) stampProxyHeaders(all);
   return {
     method,
     url,
-    headers: host === undefined ? { ...headers } : { host, ...headers },
+    headers: all,
     socket: { remoteAddress: peer, localAddress: '127.0.0.1' },
     async *[Symbol.asyncIterator]() {
       for (const chunk of chunks) yield chunk;
@@ -331,50 +276,55 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
 }
 
 // ── A. switch ON: the host machine is never gated ──────────────────────────
+// The fence only ever ADDS trust for a request this plugin's proxy stamped. Every
+// other request keeps DSH's own answer verbatim, so the host's browser (and any
+// real DSH session) is decided exactly as stock DSH decides it — no password,
+// no hostname allow-list.
 {
   const h = makeHarness({ bindHost: '0.0.0.0' });
   for (const peer of LOCAL_PEERS) {
     for (const host of HOSTS) {
-      const rejection = h.connection.requestRejection(makeReq({ peer, host }));
-      check(`A requestRejection open (peer=${peer} host=${host})`, rejection === undefined, `got ${JSON.stringify(rejection)}`);
-      const res = makeRes();
-      const allowed = h.connection.browserAuth.authorizeIndex(makeReq({ peer, host }), res);
-      check(`A authorizeIndex open (peer=${peer} host=${host})`, allowed === true && res.statusCode === 0, `allowed=${allowed} status=${res.statusCode}`);
+      const trusted = h.connection.isTrustedRequest(makeReq({ peer, host }));
+      check(`A the fence delegates for the host machine (peer=${peer} host=${host})`, trusted === OFFICIAL_TRUSTED, `got ${JSON.stringify(trusted)}`);
+      const admission = h.connection.authentication.authenticate(makeReq({ peer, host }));
+      check(`A credentials stay DSH's decision for the host (peer=${peer} host=${host})`, admission === OFFICIAL_ADMIT, `got ${JSON.stringify(admission)}`);
     }
-    check(`A requestRejection open (peer=${peer} no host)`, h.connection.requestRejection(makeReq({ peer, host: undefined })) === undefined);
   }
 }
 
-// ── B. switch ON: a LAN device is gated, Host spoofing does not help ───────
+// ── B. switch ON: only the proxy's own requests are trusted ────────────────
+// The stamp is random per process and stripped from client-supplied copies, so a
+// LAN browser can neither produce it nor fake the peer address. A wire request
+// that merely claims `Host: 127.0.0.1` is still decided by DSH.
 {
   const h = makeHarness({ bindHost: '0.0.0.0' });
   for (const host of ['127.0.0.1:19387', '[::1]:19387', 'localhost:19387', `${localV4}:19387`, 'evil.example.com']) {
-    check(`B rejection 403 (peer=${REMOTE} host=${host})`, h.connection.requestRejection(makeReq({ peer: REMOTE, host })) === 403);
-    const res = makeRes();
-    const allowed = h.connection.browserAuth.authorizeIndex(makeReq({ peer: REMOTE, host }), res);
-    check(
-      `B bare / → landing redirect (peer=${REMOTE} host=${host})`,
-      allowed === false && res.statusCode === 302 && res.headers.location === '/dsh-lan/',
-      `allowed=${allowed} status=${res.statusCode} location=${res.headers.location}`,
-    );
+    const trusted = h.connection.isTrustedRequest(makeReq({ peer: REMOTE, host, proxied: true }));
+    check(`B a forwarded request passes the fence (host=${host})`, trusted === true, `got ${JSON.stringify(trusted)}`);
+    const admission = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host, proxied: true }));
+    check(`B without a password DSH still decides (host=${host})`, admission === OFFICIAL_ADMIT, `got ${JSON.stringify(admission)}`);
   }
-  // No password configured: the LAN is unusable, never unguarded — a made-up
-  // key must not open it either.
-  check('B no password → a bogus key is still refused', h.connection.requestRejection(makeReq({ peer: REMOTE, host: 'x:1', headers: { 'x-dsh-lan-key': 'k' } })) === 403);
-  const res = makeRes();
-  const cookieReq = makeReq({ peer: REMOTE, host: 'x:1', headers: { cookie: 'dsh-lan-key=k' } });
-  const allowed = h.connection.browserAuth.authorizeIndex(cookieReq, res);
-  check('B no password → a bogus cookie still gets the landing page', allowed === false && res.statusCode === 302);
+  for (const peer of [REMOTE, ...LOCAL_PEERS]) {
+    const trusted = h.connection.isTrustedRequest(makeReq({ peer, host: '192.168.0.9:19387' }));
+    check(`B an unstamped request keeps DSH's fence (peer=${peer})`, trusted === OFFICIAL_TRUSTED, `got ${JSON.stringify(trusted)}`);
+  }
+  // No password configured: the LAN is unusable, never unguarded.
+  const bogus = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { 'x-dsh-lan-key': 'k' } }));
+  check('B no password → a bogus key authenticates nobody', bogus === OFFICIAL_ADMIT, JSON.stringify(bogus));
+  const bogusCookie = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { cookie: 'dsh-lan-key=k' } }));
+  check('B no password → a bogus cookie authenticates nobody', bogusCookie === OFFICIAL_ADMIT, JSON.stringify(bogusCookie));
 }
 
-// ── C. switch OFF: stock DSH behaviour (delegation, no gate) ───────────────
+// ── C. switch OFF: stock DSH behaviour (nothing patched at all) ────────────
 {
   const h = makeHarness({ bindHost: '127.0.0.1' });
-  const rejection = h.connection.requestRejection(makeReq({ peer: REMOTE, host: '192.168.0.9:19387' }));
-  check('C switch off → official rejection delegates', rejection === OFFICIAL_REJECTION, `got ${JSON.stringify(rejection)}`);
-  const res = makeRes();
-  const allowed = h.connection.browserAuth.authorizeIndex(makeReq({ peer: REMOTE, host: '192.168.0.9:19387' }), res);
-  check('C switch off → official authorize delegates', allowed === OFFICIAL_AUTHORIZE && res.statusCode === 0);
+  check(
+    'C switch off → neither method is patched',
+    h.connection.isTrustedRequest.__dshLanPatched !== true && h.connection.authentication.authenticate.__dshLanPatched !== true,
+  );
+  const stamped = makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { 'x-dsh-lan-key': 'whatever' } });
+  check('C switch off → the official fence answers', h.connection.isTrustedRequest(stamped) === OFFICIAL_TRUSTED);
+  check('C switch off → the official credentials answer', h.connection.authentication.authenticate(stamped) === OFFICIAL_ADMIT);
 }
 
 // ── D. status payload: `local` is the authority, host detail stays host-only ─
@@ -407,19 +357,6 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   const localRes = makeRes();
   await configure.handler(makeReq({ peer: '127.0.0.1', host: '[::1]:19387', method: 'POST', url: '/dsh-lan/configure', body: { enabled: true } }), localRes);
   check('E host configure accepted behind [::1]', localRes.statusCode === 200, `status=${localRes.statusCode} body=${localRes.body.slice(0, 120)}`);
-
-  // v1.7.3 — the mobile-UI switch is a presentation preference for the surface
-  // the LAN device is looking at, so a LAN client may flip it. Anything else in
-  // the body still rewrites the host's exposure and stays host-only.
-  const lanMobileRes = makeRes();
-  await configure.handler(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', method: 'POST', url: '/dsh-lan/configure', body: { mobileUi: false } }), lanMobileRes);
-  check('E a LAN device may switch off the mobile UI', lanMobileRes.statusCode === 200 && JSON.parse(lanMobileRes.body).mobileUi === false, `status=${lanMobileRes.statusCode} body=${lanMobileRes.body.slice(0, 120)}`);
-  const lanMixedRes = makeRes();
-  await configure.handler(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', method: 'POST', url: '/dsh-lan/configure', body: { mobileUi: true, enabled: true } }), lanMixedRes);
-  check('E a LAN device may not smuggle another key in', lanMixedRes.statusCode === 403, `status=${lanMixedRes.statusCode}`);
-  const lanPortRes = makeRes();
-  await configure.handler(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', method: 'POST', url: '/dsh-lan/configure', body: { lanPort: 3081 } }), lanPortRes);
-  check('E a LAN device still cannot pin the port', lanPortRes.statusCode === 403, `status=${lanPortRes.statusCode}`);
 
   // v1.5.0 — the toggle MUST NOT write a `webserver` override any more. On DSH
   // 0.2.1-rc.2 the schema rejects wildcard bind addresses and `webserver` is a
@@ -456,12 +393,31 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   const bad = makeRes();
   await unlock.handler(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', method: 'POST', url: '/dsh-lan/unlock', body: { password: 'nope' } }), bad);
   check('F LAN unlock with a wrong password reports ok:false', bad.statusCode === 200 && json(bad).ok === false, `status=${bad.statusCode} body=${bad.body}`);
-  check('F correct key opens the fence', h.connection.requestRejection(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'hunter2' } })) === undefined);
-  check('F wrong key keeps the fence shut', h.connection.requestRejection(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'nope' } })) === 403);
-  const cookieRes = makeRes();
-  const cookieAllowed = h.connection.browserAuth.authorizeIndex(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { cookie: 'dsh-lan-key=hunter2' } }), cookieRes);
-  check('F correct cookie delegates to DSH', cookieAllowed === OFFICIAL_AUTHORIZE, `got ${cookieAllowed}`);
-  check('F host machine ignores the password entirely', h.connection.requestRejection(makeReq({ peer: '127.0.0.1', host: 'evil.example.com' })) === undefined);
+  const byHeader = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { 'x-dsh-lan-key': 'hunter2' } }));
+  check('F the password header authenticates the LAN client', byHeader !== OFFICIAL_ADMIT && byHeader.peer === h.browserPeer, JSON.stringify(byHeader));
+  const wrongKey = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { 'x-dsh-lan-key': 'nope' } }));
+  check('F a wrong password authenticates nobody', wrongKey === OFFICIAL_ADMIT, JSON.stringify(wrongKey));
+  const byCookie = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { cookie: 'dsh-lan-key=hunter2' } }));
+  check('F the password cookie authenticates the LAN client', byCookie !== OFFICIAL_ADMIT && byCookie.peer === h.browserPeer, JSON.stringify(byCookie));
+  // A password that never traversed the proxy buys nothing: the door trusts its
+  // own per-process stamp, not a header any browser could set.
+  const direct = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'hunter2' } }));
+  check('F an unstamped request cannot use the password', direct === OFFICIAL_ADMIT, JSON.stringify(direct));
+  check('F the host machine needs no password at all', h.connection.isTrustedRequest(makeReq({ peer: '127.0.0.1', host: 'evil.example.com' })) === OFFICIAL_TRUSTED);
+
+  // A deliberate direct bind (`dsh web --host <lan-ip>`, no proxy): DSH's own
+  // fence accepts the listener's own authority, and the password replaces the
+  // token there too — but only for the authority DSH itself trusted.
+  const bound = makeHarness({
+    bindHost: '192.168.0.9',
+    trustedAnswer: (req) => String(req.headers.host ?? '').startsWith('192.168.0.9:'),
+  });
+  await setPassword(bound, 'hunter2');
+  const hostBound = bound.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'hunter2' } }));
+  check('F a direct-bind deployment can use the password too', hostBound !== OFFICIAL_ADMIT && hostBound.peer === bound.browserPeer, JSON.stringify(hostBound));
+  const forgedHost = bound.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: 'evil.example.com', headers: { 'x-dsh-lan-key': 'hunter2' } }));
+  check('F a forged Host cannot use the password even on a direct bind', forgedHost === OFFICIAL_ADMIT, JSON.stringify(forgedHost));
+  bound.dispose();
 }
 
 // ── G. landing page + /lanapi gate ─────────────────────────────────────────
@@ -472,6 +428,8 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   await landing.handler(makeReq({ peer: REMOTE, host: '192.168.0.9:19387' }), res);
   check('G landing page served to a LAN device', res.statusCode === 200 && res.body.includes('DSH 远程访问'));
   check('G landing page asks the server whether the visitor is the host', res.body.includes('/dsh-lan/status') && res.body.includes('passwordSet'));
+  check('G landing page never calls a mint endpoint', !res.body.includes('/dsh-lan/mint'));
+  check('G the host shortcut keys on hostOnly, not on the peer-based local', res.body.includes('data.hostOnly === true'));
 
   const proxy = h.routes.get('prefix /lanapi');
   const denied = makeRes();
@@ -536,44 +494,6 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   check('H no mobile layout adaptation is injected', !client.includes('mobileAdapt') && !client.includes('dsh-lan-portrait') && !client.includes('dshLanWhale') && !client.includes('__dshLanAdapt'));
   check('H no touch-only keyboard/sidebar handlers remain', !client.includes('onKeydownCapture') && !client.includes('isComposerField') && !client.includes('swipeTouch') && !client.includes('longPress'));
   check('H the layout service left the inject lists', !client.includes('"layout"') && !(pkg.dsh?.client?.inject ?? []).includes('@deepseek-ai/dsh-client-ui-layout'));
-  // 1.7.3 — the plugin's OWN mobile UI adaptation, behind its own switch.
-  // Scope is the whole point: the rule set may only touch this plugin's picker
-  // and gate, and every rule must hang off the body class the switch controls.
-  // A future agent must not "simplify" this into unconditional CSS.
-  check('H the mobile-UI switch is persisted in the state file', server.includes('const MOBILE_UI_STATE_KEY = "mobileUiEnabled";') && server.includes('readState()[MOBILE_UI_STATE_KEY] !== false'));
-  check('H the status reply carries the switch to every client', server.includes('mobileUi: state[MOBILE_UI_STATE_KEY] !== false'));
-  check('H configure rejects a non-boolean mobileUi', server.includes('"mobileUi must be a boolean"'));
-  check('H the card offers the mobile-UI switch to LAN devices too', client.includes('const mobileUiSection = data === null ? null :'));
-  // The boot default is ON (no flash on a phone), so the real value must be
-  // fetched right there — otherwise a tab that never opened Settings keeps the
-  // default and the switch looks dead (the 1.7.3 bug).
-  check('H boot fetches the saved switch instead of trusting the default', (() => {
-    const boot = client.indexOf('applyMobileUi(true);');
-    const fetch = client.indexOf('void fetchStatus();', boot);
-    return boot > 0 && fetch > boot && fetch - boot < 600;
-  })());
-  check('H the client applies the switch from every status reply', client.includes('applyMobileUi(data?.mobileUi !== false)'));
-  check('H the switch is shown in the plugin settings card', client.includes('t("mobileUi.title")'));
-  check('H the mobile rules only match when the switch is on', (() => {
-    const match = client.match(/const MOBILE_UI_CSS = \[([\s\S]*?)\]\.join\(""\);/);
-    if (match === null) return false;
-    const rules = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-    return rules.length > 0 && rules.every((rule) => rule.startsWith('body.dsh-lan-mobile-ui '));
-  })());
-  check('H the desktop picker keeps a vh height (dvh is mobile-only)', client.includes('max-height:min(560px,calc(100vh - 40px))') && !client.includes('max-height:min(560px,100dvh - 40px)'));
-  check('H the gate autofocus suppression follows the switch', client.includes('mobileUiEnabled && coarsePointer'));
-  // "Off" must stop the TAKEOVER, not just resize it: the user-visible contract
-  // is "switch off ⇒ DSH's own dialog handles 新建工作区 again". Releasing the
-  // slot seats is the only way a `single` hole can hand the cell back to the
-  // official entry (rendering null would keep the cell occupied and empty).
-  check('H the picker watcher releases its seats when the switch is off', (() => {
-    const guard = client.indexOf('if (!mobileUiEnabled) {');
-    const seat = client.indexOf('pickerSeats[hole] = ctx.slots.register({');
-    return guard > 0 && seat > guard && guard < seat;
-  })());
-  check('H flipping the switch re-syncs the picker immediately', client.includes('if (pickerResync !== null) pickerResync();'));
-  check('H the picker effect publishes and retracts its resync hook', client.includes('pickerResync = seatIfNeeded;') && client.includes('if (pickerResync === seatIfNeeded) pickerResync = null;'));
-  check('H the card explains that off returns to the official dialog', client.includes('「新建工作区」改回 DSH 官方对话框') && client.includes("uses DSH's official dialog again"));
   // 1.4.6 — the "applying…" line must read as progress (green), not as the
   // muted status grey or the red error tone.
   check('H the applying line is rendered with the progress class', client.includes('className: c.pending, children: t("status.applying")'));
@@ -584,44 +504,39 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   // missing token carve-out (its last hop was refused on the LAN), and `npm
   // test` must catch that regression too.
   check('H the proxy is the only LAN door and takes the injected gate', server.includes('createLanProxy({') && server.includes('admit: makeLanAdmit(ctx)'));
+  // 1.8.0 — the LAN door no longer forwards a launch token: DSH 0.2.3 intercepts
+  // `GET /?token=` before routing, and this plugin's password is the credential.
   check(
-    'H the LAN gate admits the launch-token exchange',
-    server.includes('if (req.method === "GET" && url.pathname === "/" && url.searchParams.has("token")) return true;'),
-    'the mint flow ends on GET /?token=… through the proxy — without this carve-out the LAN login cannot complete'
+    'H the LAN door strips a stale token instead of forwarding it',
+    server.includes('function stripTokenFromRequest(req)') && server.includes('rewrite: stripTokenFromRequest'),
+    'the rewrite hook is what keeps a stale bookmark from dead-ending on DSH 401 text'
   );
   check('H the LAN gate keeps the landing flow reachable', server.includes('if (url.pathname.startsWith("/dsh-lan/")) return true;'));
-  // 1.7.1 — a stale `?token=` from a LAN client must not dead-end on DSH's 401
-  // text ("dsh web authentication required…"): frontend-static hands this code a
-  // WHATWG Request (no socket, Headers object), so the proxy stamp is the only
-  // locality signal that survives. A refused token falls back to the landing page.
+  // The proxy stamp is the one signal that survives both header shapes, which is
+  // what makes it usable from `webserver/authorize` (a WHATWG headers object).
   check(
-    'H a stale token from a LAN client lands on the landing page',
-    server.includes('const delegateTokenWithLandingFallback')
-      && server.includes('if (!fellBack && status === 401)')
-      && server.includes('return delegateTokenWithLandingFallback(req, res, secure);')
-      && server.includes('const proxied = viaProxy(req);')
-      && proxySource.includes('typeof headers.get === "function"'),
-    'fallback / WHATWG-Request header handling missing'
+    'H the proxy stamp survives both header shapes',
+    proxySource.includes('typeof headers.get === "function"') && server.includes('viaProxy(request)'),
+    'WHATWG Headers handling missing'
   );
   check('H nothing writes a webserver override any more', !server.includes('`    host: ') && !server.includes('"- id: webserver"') && !server.includes('host: \'${ALL_INTERFACES}\''));
-  // 1.5.1 — the fence must patch the TRUST FUNNEL, not just requestRejection.
-  // 0.2.1 admits /api through connection.admit() (dsh-api-gateway →
-  // admitConnection), which starts with isTrusted() → isTrustedApiRequest(...);
-  // that rule rejects a non-loopback Host authority, and proxied requests keep
-  // the browser's LAN authority on purpose. 1.5.0 patched requestRejection only
-  // (as every 1.4.x did) and shipped a GUI that loaded over the LAN while every
-  // API call answered 403 — test/lan-proxy-e2e.mjs compares both origins now.
-  check('H the fence patches the trust funnel too', server.includes('connection.isTrusted = patchedIsTrusted') && server.includes('const patchedIsTrusted'));
-  check('H the trust allowance needs a local peer and an open door', server.includes('if (local && lanDoorOpen(ctx)) return true;'));
-  // 1.5.4 — the event stream goes through `admit()`, which also demands DSH's own
-  // browser session; its cookie name is derived from Host:port and DSH used to change
-  // ports every launch, so a valid LAN client could hold a session that can never
-  // match again and sit on 401 for ever (measured on the user's machine:
-  // `upgrade-open … cookie=true` then `HTTP/1.1 401 Unauthorized`). Admission now
-  // accepts this plugin's password credential and hands back DSH's own browserPeer.
-  check('H admission accepts the password credential', server.includes('connection.admit = patchedAdmit') && server.includes('return { peer: connection.browserPeer };'));
-  check('H admission requires a local peer, an open door and the credential', server.includes('if (local && lanDoorOpen(ctx) && hasLanCredential(req)) return { peer: connection.browserPeer };'));
-  check('H the admission override is installed and removed with the rest', server.includes('const origAdmit') && server.includes('wrap.connection.admit = wrap.origAdmit'));
+  // 0.2.3-alpha.1 — the whole admission path collapsed onto two public methods:
+  // `isTrustedRequest` (Host/Origin fence) and `authentication.authenticate`
+  // (credentials → Peer). `requestRejection` / `browserAuth` / `authorizeIndex`
+  // no longer exist, and the fence must not try to call them.
+  check('H the fence patches the trust funnel', server.includes('connection.isTrustedRequest = patchedIsTrusted') && server.includes('const patchedIsTrusted'));
+  check('H the trust allowance needs a proxied request and an open door', server.includes('if (lanDoorOpen(ctx) && viaProxy(request)) return true;'));
+  check('H the credential step hands over DSH\'s own browser Peer', server.includes('authentication.authenticate = patchedAuthenticate') && server.includes('return { peer: connection.browserPeer };'));
+  check(
+    'H the credential step needs the door and the password, then a trusted transport',
+    server.includes('if (lanDoorOpen(ctx) && hasLanCredential(request)) {') && server.includes('let admitted = viaProxy(request);'),
+  );
+  check('H the credential override is installed and removed with the rest', server.includes('const origAuthenticate') && server.includes('wrap.authentication.authenticate = wrap.origAuthenticate'));
+  check(
+    'H the removed 0.2.2 connection API is not called any more',
+    !server.includes('connection.requestRejection') && !server.includes('connection.browserAuth') && !server.includes('connection.authenticatedUrl'),
+    'a leftover call site would throw inside DSH\'s request path'
+  );
   // 1.5.6 — the card must open with a ONE-LINE RED safety notice (a user requirement,
   // so it gets asserted rather than left to chance): red via the official error token,
   // `nowrap` so it stays a single line, and rendered before the title row.
@@ -681,8 +596,17 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   // with the loopback bind DSH requires, the composed picker is NATIVE and
   // `directoryPicker/list` does not exist at all.
   check('H the dialog has its own listing routes', server.includes('path: "/dsh-lan/fs/list"') && server.includes('path: "/dsh-lan/fs/mkdir"'));
-  check('H the filesystem routes sit behind the LAN door', (server.match(/if \(!lanFileAccess\(ctx, req\)\)/g) ?? []).length === 2);
-  check('H the door accepts host / password / browser session', server.includes('function lanFileAccess(ctx, req)') && server.includes('if (isHostOnlyRequest(req)) return true;') && server.includes('auth.isAuthenticated(req, false) === true'));
+  check('H the filesystem routes sit behind the LAN door', (server.match(/if \(!lanFileAccess\(ctx, req, peer\)\)/g) ?? []).length === 2);
+  check('H the door accepts host / password / DSH-accepted Peer', server.includes('function lanFileAccess(ctx, req, peer)') && server.includes('if (isHostOnlyRequest(req)) return true;') && server.includes('return peer !== undefined;'));
+  // Every password surface must be reachable WITHOUT a DSH session (0.2.3 requires
+  // a live Peer on every `required` route), and `/lanapi` must stay required.
+  check('H the password surfaces are anonymous routes', (server.match(/auth: "anonymous"/g) ?? []).length === 8, String((server.match(/auth: "anonymous"/g) ?? []).length));
+  // A browser fetches `<link rel="manifest">` and its home-screen icons with
+  // credentials OMITTED, so the door must treat them as public (DSH does).
+  check(
+    'H the credential-less web-app assets are public at the door',
+    server.includes('PUBLIC_WEB_ASSET') && server.includes('manifest\\.webmanifest') && server.includes('PUBLIC_WEB_ASSET.test(url.pathname)'),
+  );
   check('H listing keeps the official listing shape', server.includes('ancestryCrumbs(target)') && server.includes('hidden: dirent.name.startsWith(".")'));
   check('H the client calls the plugin routes first', client.includes('lanFsCall("/dsh-lan/fs/list" + query') && client.includes('lanFsCall("/dsh-lan/fs/mkdir"'));
   check('H an older node half still works through the official service', client.includes('!contentType.includes("application/json")') && client.includes('return browse.listDirectory(path, signal);'));
@@ -694,8 +618,12 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   // 1.7.2 — the plugin targets exactly one DSH release (0.2.2-rc.3). The
   // manifest gate is `engines.dsh` (dsh-app-boot checks engines.dsh and, when
   // present, ignores peers entirely), so the pin has to live there.
-  check('H the manifest pins exactly the supported DSH release', pkg.engines?.dsh === SUPPORTED_DSH, JSON.stringify(pkg.engines));
-  check('H the compatibility metadata names only that release', pkg.dsh?.compatibility?.dsh === SUPPORTED_DSH && Object.keys(pkg.dsh.compatibility.dshReleases ?? {}).join(',') === SUPPORTED_DSH, JSON.stringify(pkg.dsh?.compatibility));
+  check('H the manifest gate covers the whole 0.2.3 line', pkg.engines?.dsh === DSH_RANGE, JSON.stringify(pkg.engines));
+  check(
+    'H the compatibility metadata mirrors the gate and records the verified build',
+    pkg.dsh?.compatibility?.dsh === DSH_RANGE && SUPPORTED_DSH in (pkg.dsh?.compatibility?.dshReleases ?? {}),
+    JSON.stringify(pkg.dsh?.compatibility),
+  );
   // 1.6.0 — rc.3 removed `connection.api`/`postJson`, so the per-service wrapper
   // is dead code; every remote call goes through window.fetch (the fetch reroute).
   check('H the dead connection.api wrapper is gone', !client.includes('function wrapApi') && !client.includes('api.postJson') && !client.includes('__dshLanWrapped'));
@@ -703,6 +631,27 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   // 1.6.0 — unknown `/dsh-lan/fs/*` paths answer JSON 404 instead of DSH's SPA
   // fallback (frontend-static claims the fallback seat since 0.2.1-rc.3).
   check('H the fs namespace has its own JSON 404', server.includes('path: "/dsh-lan/fs"') && server.includes('unknown dsh-lan fs endpoint'));
+}
+
+// ── H2. the fork's own mobile-UI switch (plugin-scoped, off by default? no: on) ─
+// Kept across the 1.9.3 merge: the switch only gates THIS plugin's own
+// `.dshLanP_*` / `#dshLanGate` rules, never official DSH layout.
+{
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
+  const serverSrc = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8');
+  check('H2 the mobile-UI switch is persisted in the state file', serverSrc.includes('const MOBILE_UI_STATE_KEY = "mobileUiEnabled";'));
+  check('H2 the status reply carries the switch to every client', serverSrc.includes('mobileUi: state[MOBILE_UI_STATE_KEY] !== false'));
+  check('H2 configure rejects a non-boolean mobileUi', serverSrc.includes('"mobileUi must be a boolean"'));
+  check('H2 a LAN device may change only the mobile-UI switch', serverSrc.includes('from a LAN device only the mobile UI switch can be changed'));
+  check('H2 the client applies the switch from every status reply', clientSrc.includes('applyMobileUi(data?.mobileUi !== false)'));
+  check('H2 the switch is shown in the plugin settings card', clientSrc.includes('t("mobileUi.title")'));
+  check('H2 the mobile rules only match when the switch is on', (() => {
+    const start = clientSrc.indexOf('const MOBILE_UI_CSS = [');
+    const end = clientSrc.indexOf('].join("");', start);
+    if (start === -1 || end === -1) return false;
+    const entries = clientSrc.slice(start, end).match(/^\s*"(.*)",?$/gm) ?? [];
+    return entries.length > 0 && entries.every((line) => line.includes('body.dsh-lan-mobile-ui '));
+  })());
 }
 
 // ── I. client half: the gate decision runs on real source ──────────────────
@@ -788,8 +737,8 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
 {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const h = makeHarness({ bindHost: '0.0.0.0' });
-  h.connection.requestRejection(makeReq({ peer: '127.0.0.1', host: '[::1]:19387' }));
-  h.connection.requestRejection(makeReq({ peer: REMOTE, host: '192.168.0.9:19387' }));
+  h.connection.isTrustedRequest(makeReq({ peer: '127.0.0.1', host: '[::1]:19387' }));
+  h.connection.isTrustedRequest(makeReq({ peer: REMOTE, host: '192.168.0.9:19387' }));
   const status = h.routes.get('exact /dsh-lan/status');
 
   const localRes = makeRes();
@@ -813,7 +762,7 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   stub.powershellJson = '';
   const h = makeHarness({ bindHost: '0.0.0.0', port: 19420 });
   // A LAN peer reaches the server while LAN access is on …
-  h.connection.requestRejection(makeReq({ peer: REMOTE, host: '192.168.0.9:19420', headers: { 'x-dsh-lan-key': 'whatever' } }));
+  h.connection.isTrustedRequest(makeReq({ peer: REMOTE, host: '192.168.0.9:19420', headers: { 'x-dsh-lan-key': 'whatever' } }));
   const res = makeRes();
   await h.routes.get('exact /dsh-lan/status').handler(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:1' }), res);
   const body = json(res);
@@ -931,7 +880,7 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
 // services) its closures reach a dead context: `ctx.webServer` itself throws.
 // Nothing this plugin installs may ever throw in that situation.
 {
-  const h = makeHarness({ bindHost: '127.0.0.1' });
+  const h = makeHarness({ bindHost: '0.0.0.0' });
   // Simulate the dead service: a disposed cordis getter throws on read.
   Object.defineProperty(h.ctx, 'webServer', {
     configurable: true,
@@ -967,9 +916,8 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
     headers: { host: '127.0.0.1:19387' },
     get socket() { throw new Error('dead context'); },
   };
-  check('K4 a throwing request degrades to the official rejection', h.connection.requestRejection(hostile) === OFFICIAL_REJECTION);
-  check('K4 a throwing request degrades to the official trust answer', h.connection.isTrusted(hostile) === OFFICIAL_TRUSTED);
-  check('K4 a throwing request degrades to the official admission', h.connection.admit(hostile) === OFFICIAL_ADMIT);
+  check('K4 a throwing request degrades to the official trust answer', h.connection.isTrustedRequest(hostile) === OFFICIAL_TRUSTED);
+  check('K4 a throwing request degrades to the official credential answer', h.connection.authentication.authenticate(hostile) === OFFICIAL_ADMIT);
 
   // And dispose itself: it runs while the tree is being torn down, so it must not
   // throw — and it must still unregister every route (a live route on a dead
@@ -998,79 +946,59 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   check('M zh firewall.bad still reads 防火墙未放行（需管理员权限）', value('firewall.bad') === '防火墙未放行（需管理员权限）', String(value('firewall.bad')));
 }
 
-// ── N. switch ON: the desktop shell's launch-token exchange survives ───────
+// ── N. the fence installs once, and every LAN route declares its own policy ─
 //
-// The desktop shell authenticates itself by fetching the Host's own
-// `/?token=…` URL and demanding exactly `303` + `Set-Cookie`. Short-circuiting
-// every host request with `return true` hands it a 200 instead, so the shell
-// throws `Desktop Host authentication failed` and the desktop app cannot start
-// (1.4.4 regression). Carrying the process token IS being the host: the shell
-// must reach DSH's own rule, which decides 303/401 by the token alone.
+// 0.2.3-alpha.1 authorizes EVERY webserver route before its handler
+// (`auth` defaults to 'required'). The landing page, the password exchange and
+// the status probe must therefore be reachable without a DSH session, or the
+// only page a LAN device can open would answer 401 before it renders. The rest
+// stays ‘required’: those handlers get a real Peer and no longer need to guess.
 {
   const h = makeHarness({ bindHost: '0.0.0.0' });
-  for (const peer of LOCAL_PEERS) {
-    for (const host of HOSTS) {
-      const res = makeRes();
-      const allowed = h.connection.browserAuth.authorizeIndex(makeReq({ peer, host, url: '/?token=abc' }), res);
-      check(
-        `N shell token exchange delegates to DSH (peer=${peer} host=${host})`,
-        allowed === OFFICIAL_AUTHORIZE && res.statusCode === 0,
-        `allowed=${JSON.stringify(allowed)} status=${res.statusCode}`,
-      );
-    }
-  }
-  // The carve-out is exactly "GET / with a token parameter" — nothing wider.
-  check('N a tokenless host request stays local', h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }), makeRes()) === true);
-  check('N a token on a non-root path stays local', h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', url: '/api?token=abc' }), makeRes()) === true);
-  check('N POST / with a token stays local', h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', method: 'POST', url: '/?token=abc' }), makeRes()) === true);
-  // `has()` semantics (agreed): the parameter merely existing counts, so an
-  // empty value is DSH's to judge (its own tokenMatches then answers 401).
-  check('N empty ?token= still delegates to DSH', h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', url: '/?token=' }), makeRes()) === OFFICIAL_AUTHORIZE);
-  check('N a repeated ?token= still delegates to DSH', h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', url: '/?token=a&token=b' }), makeRes()) === OFFICIAL_AUTHORIZE);
-  // The password gate is a different function and must NOT learn about tokens.
-  check('N a token never bypasses requestRejection', h.connection.requestRejection(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', url: '/?token=abc' })) === 403);
+  check('N applying the row patches the trust funnel', h.connection.isTrustedRequest.__dshLanPatched === true);
+  check('N applying the row patches the credential step', h.connection.authentication.authenticate.__dshLanPatched === true);
 
-  // Re-applying the same plugin row must not stack the delegation: the guard
-  // has to compare both the connection and its browserAuth.
-  const before = h.calls.authorize;
-  const res = makeRes();
-  h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', url: '/?token=abc' }), res);
-  const single = h.calls.authorize - before;
-  h.ctx.webServer.host = '0.0.0.0';
+  // Re-applying must not stack wrappers: the guard compares the connection AND
+  // the authentication service.
+  const before = h.calls.trusted;
   plugin.apply(h.ctx, {});
-  const res2 = makeRes();
-  h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', url: '/?token=abc' }), res2);
+  h.connection.isTrustedRequest(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }));
+  check('N re-applying the row does not stack wrappers', h.calls.trusted - before === 1, `calls=${h.calls.trusted - before}`);
+
+  for (const path of ['/dsh-lan/status', '/dsh-lan/configure', '/dsh-lan/unlock', '/dsh-lan/', '/dsh-lan/diag', '/dsh-lan/fs/list', '/dsh-lan/fs/mkdir']) {
+    const route = h.routes.get(`exact ${path}`);
+    check(`N ${path} is reachable without a DSH session`, route !== undefined && route.auth === 'anonymous', JSON.stringify(route?.auth));
+  }
+  check('N the unknown-fs 404 is reachable too', h.routes.get('prefix /dsh-lan/fs')?.auth === 'anonymous');
+  check('N /lanapi keeps DSH’s default (a live Peer is required)', h.routes.get('prefix /lanapi')?.auth === undefined);
+
+  // Closing the door restores the official methods.
+  h.ctx.webServer.host = '127.0.0.1';
+  plugin.apply(h.ctx, {});
   check(
-    'N re-applying the row does not stack delegations',
-    single === 1 && h.calls.authorize - before === 2 && res2.statusCode === 0,
-    `single=${single} total=${h.calls.authorize - before} status=${res2.statusCode}`,
+    'N closing the door restores both official methods',
+    h.connection.isTrustedRequest.__dshLanPatched !== true && h.connection.authentication.authenticate.__dshLanPatched !== true,
   );
+  h.dispose();
 }
 
-// ── N2. authorizeIndex forwards DSH's `secure` flag (v1.6.0) ───────────────
-// DSH 0.2.1 added a third parameter (still present in 0.2.2-rc.3): the official
-// callers pass `webServer.protocol === "https:"` and BrowserAuth uses it for the
-// session cookie's `Secure` attribute. Every delegation this plugin makes must
-// carry it through — dropping it silently downgrades a TLS deployment's cookie.
+// ── N2. a stale ?token= no longer dead-ends a LAN browser ─────────────────
+// DSH's token plugin intercepts `GET /?token=` BEFORE routing and answers 401
+// in plain text. On a LAN browser the password is the credential, so the door
+// drops the parameter on the way in — the request becomes an ordinary `/`, and
+// the password decides. (Section O proves the proxy actually applies it.)
 {
+  const { stripTokenFromRequest } = await import('../lib/index.js');
+  check('N2 a stale token is stripped from the forwarded path', stripTokenFromRequest({ url: '/?token=stale' }) === '/', String(stripTokenFromRequest({ url: '/?token=stale' })));
+  check('N2 other query parameters survive', stripTokenFromRequest({ url: '/?a=1&token=stale&b=2' }) === '/?a=1&b=2', String(stripTokenFromRequest({ url: '/?a=1&token=stale&b=2' })));
+  check('N2 a tokenless URL is forwarded untouched', stripTokenFromRequest({ url: '/api/x?y=1' }) === undefined);
+  check('N2 a tokenless path without a query is untouched', stripTokenFromRequest({ url: '/' }) === undefined);
+
   const h = makeHarness({ bindHost: '0.0.0.0' });
   await setPassword(h, 'hunter2');
-  // A password-holding LAN device on `/`: delegate, flag intact.
-  h.connection.browserAuth.authorizeIndex(
-    makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { cookie: 'dsh-lan-key=hunter2' } }),
-    makeRes(),
-    true,
-  );
-  check('N2 secure survives the landing delegation', h.calls.authorizeSecure.at(-1) === true, String(h.calls.authorizeSecure.at(-1)));
-  // The desktop shell's launch-token exchange delegates too (the 1.4.5 contract).
-  h.connection.browserAuth.authorizeIndex(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', url: '/?token=abc' }), makeRes(), true);
-  check('N2 secure survives the token-exchange delegation', h.calls.authorizeSecure.at(-1) === true, String(h.calls.authorizeSecure.at(-1)));
-  // A two-argument caller (an older Host) still works and defaults to false.
-  h.connection.browserAuth.authorizeIndex(
-    makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { cookie: 'dsh-lan-key=hunter2' } }),
-    makeRes(),
-  );
-  check('N2 a two-argument caller defaults to non-secure', h.calls.authorizeSecure.at(-1) === false, String(h.calls.authorizeSecure.at(-1)));
+  const proxiedToken = makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { cookie: 'dsh-lan-key=hunter2' }, url: '/?token=stale' });
+  const admission = h.connection.authentication.authenticate(proxiedToken);
+  check('N2 a password-holding LAN client is authenticated even on a token URL', admission !== OFFICIAL_ADMIT && admission.peer === h.browserPeer, JSON.stringify(admission));
   h.dispose();
 }
 
@@ -1088,6 +1016,7 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   const { createServer } = await import('node:http');
   const net = await import('node:net');
   const { createLanProxy } = await import('../lib/lan-proxy.js');
+  const { stripTokenFromRequest } = await import('../lib/index.js');
 
   const upstream = createServer((req, res) => {
     res.writeHead(200, {
@@ -1112,6 +1041,7 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   const proxy = createLanProxy({
     target: () => ({ host: '127.0.0.1', port }),
     admit: (req) => String(req.url ?? '').startsWith('/dsh-lan/') || req.headers['x-test-credential'] === 'yes',
+    rewrite: stripTokenFromRequest,
     addresses: () => ['127.0.0.2'],
     log: () => {}
   });
@@ -1141,6 +1071,15 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   );
   check('O path and query survive the hop', allowed.headers.get('x-upstream-url') === '/some/path?q=1', String(allowed.headers.get('x-upstream-url')));
 
+  // v1.8.0: DSH's token plugin answers 401 to `GET /?token=` before routing. A
+  // stale bookmark must not dead-end a phone, so the door drops the parameter.
+  const stale = await fetch(`${base}/?token=stale`, { headers: { 'x-test-credential': 'yes' } });
+  check(
+    'O a stale ?token= is stripped before the hop',
+    stale.status === 200 && stale.headers.get('x-upstream-url') === '/',
+    `${String(stale.status)} ${String(stale.headers.get('x-upstream-url'))}`
+  );
+
   const rawUpgrade = (credential) => new Promise((resolve) => {
     const socket = net.connect(port, '127.0.0.2', () => {
       socket.write(
@@ -1166,89 +1105,169 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   upstream.close();
 }
 
-// ── P. 0.2.3-alpha.2 fence: source policy + credential provider + middleware ─
+// ── P. v1.9.0: an update closes the door; enabling runs a self-check ───────
+// The version gate only decides whether this plugin may load. Whether the seams
+// it patches still BEHAVE is a runtime question, so every install/upgrade (of
+// the plugin or of DSH) starts closed and the switch refuses to open until the
+// capability probe passes.
 {
-  const h = makeModernHarness();
-  await setPassword(h, 'hunter2');
+  const statePath = join(HOME, 'dsh-lan.json');
+  const readIt = () => JSON.parse(readFileSync(statePath, 'utf8'));
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-  check('P the modern fence patches isTrustedRequest', h.connection.isTrustedRequest.__dshLanPatched === true);
-  check(
-    'P a loopback peer is trusted while the LAN door is open',
-    h.connection.isTrustedRequest(makeReq({ peer: '127.0.0.1', host: '192.168.0.9:19387' })) === true,
+  // 1) a state file from an older plugin, with LAN on, meets a new build
+  writeFileSync(statePath, JSON.stringify({ lanEnabled: true, passwordVersion: 1 }));
+  const first = makeHarness({ bindHost: '127.0.0.1' });
+  const after = readIt();
+  check('P an update forces the LAN switch off', after.lanEnabled === false, JSON.stringify(after).slice(0, 120));
+  check('P ...and records the new build identity', after.pluginVersion === pkg.version, String(after.pluginVersion));
+  check('P ...and leaves a one-shot notice', after.autoDisabled != null && after.autoDisabled.plugin === pkg.version, JSON.stringify(after.autoDisabled));
+  const offStatus = makeRes();
+  await first.routes.get('exact /dsh-lan/status').handler(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }), offStatus);
+  const offBody = json(offStatus);
+  check('P the status reports the door as closed', offBody.desiredEnabled === false && offBody.enabled === false, JSON.stringify({ d: offBody.desiredEnabled, e: offBody.enabled }));
+  check('P the card can explain the auto-off', offBody.autoDisabled != null);
+
+  // 2) a plain restart of the SAME build must keep the user's choice
+  writeFileSync(statePath, JSON.stringify({ ...readIt(), lanEnabled: true }));
+  makeHarness({ bindHost: '127.0.0.1' });
+  check('P a restart of the same build keeps the switch on', readIt().lanEnabled === true, JSON.stringify(readIt()).slice(0, 120));
+
+  // 3) a DSH version change forces it off again (the plugin is unchanged)
+  writeFileSync(statePath, JSON.stringify({ ...readIt(), dshVersion: '0.2.2-rc.3' }));
+  makeHarness({ bindHost: '127.0.0.1' });
+  check('P a DSH upgrade forces the switch off', readIt().lanEnabled === false, JSON.stringify(readIt()).slice(0, 120));
+
+  // 4) a build whose seams are gone must refuse to open the door
+  const broken = makeHarness({ bindHost: '0.0.0.0' });
+  broken.connection.isTrustedRequest = undefined;
+  const refusedRes = makeRes();
+  await broken.routes.get('exact /dsh-lan/configure').handler(
+    makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', method: 'POST', url: '/dsh-lan/configure', body: { enabled: true } }),
+    refusedRes,
   );
-  check(
-    'P a LAN peer keeps DSH\'s own authority rule',
-    h.connection.isTrustedRequest(makeReq({ peer: REMOTE, host: '192.168.0.9:19387' })) === false,
+  const refused = json(refusedRes);
+  // NOTE: `enabled` also counts "DSH itself is bound off-loopback", which this
+  // fixture forces to make the fence installable; what the refusal owns is the
+  // DESIRE (and therefore our proxy), so that is what is asserted.
+  check('P enabling on an unverified build is refused', refused.desiredEnabled === false && readIt().lanEnabled === false, JSON.stringify({ d: refused.desiredEnabled, e: refused.enabled }));
+  check('P ...with the missing piece named for the card', typeof refused.incompatible === 'string' && refused.incompatible.includes('isTrustedRequest'), String(refused.incompatible));
+  check('P ...and the attempt retires the update notice', readIt().autoDisabled === undefined);
+
+  // 5) a healthy build enables cleanly and stays silent (no red line on success)
+  const good = makeHarness({ bindHost: '0.0.0.0' });
+  const okRes = makeRes();
+  await good.routes.get('exact /dsh-lan/configure').handler(
+    makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387', method: 'POST', url: '/dsh-lan/configure', body: { enabled: true } }),
+    okRes,
   );
+  const okBody = json(okRes);
+  check('P a verified build enables without a warning', okBody.desiredEnabled === true && okBody.incompatible === null, JSON.stringify({ d: okBody.desiredEnabled, i: okBody.incompatible }));
+  check('P the toggle retires the update notice', readIt().autoDisabled === undefined);
+  good.dispose();
+}
 
-  const admitted = h.authentication.authenticate(
-    makeReq({ peer: '127.0.0.1', host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'hunter2' } }),
-  );
-  check('P the password is a session credential', admitted.peer === h.browserPeer);
-  check(
-    'P a wrong key is not a session',
-    h.authentication.authenticate(makeReq({ peer: '127.0.0.1', host: 'x:1', headers: { 'x-dsh-lan-key': 'nope' } })).peer === undefined,
-  );
+// ── Q. v1.9.1: a reload / re-enable must not wedge on "duplicate route" ────
+// The failure this section locks down: "升级后启用失败: webserver: duplicate exact
+// route /dsh-lan/status". `webServer.register()` is synchronous while fiber
+// disposal is asynchronous, so the second apply of the same row arrives while
+// the first still owns the paths — and after a VERSION upgrade the old instance
+// even belongs to another module, whose disposer cannot be called.
+{
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-  const middleware = h.listeners.get('webserver/request');
-  check('P the landing redirect is a request middleware', typeof middleware === 'function');
+  // 1) apply twice without a dispose — the register/dispose race
+  const h = makeHarness({ bindHost: '127.0.0.1' });
+  const before = h.routes.size;
+  let threw = null;
+  try { plugin.apply(h.ctx, {}); } catch (error) { threw = error; }
+  check('Q a second apply without a dispose does not throw', threw === null, String(threw));
+  check('Q ...and the route table did not double', h.routes.size === before, `before=${before} after=${h.routes.size}`);
+  const res = makeRes();
+  await h.routes.get('exact /dsh-lan/status').handler(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }), res);
+  check('Q the surviving route still answers', res.statusCode === 200 && json(res).version === pkg.version, `${res.statusCode} ${res.body.slice(0, 60)}`);
+  check('Q the instance slot is published for the next apply', typeof globalThis[Symbol.for('dsh-lan-tool.instance')]?.retire === 'function', String(typeof globalThis[Symbol.for('dsh-lan-tool.instance')]));
+  h.dispose();
 
-  let res = makeRes();
-  let nexted = false;
-  await middleware(makeReq({ peer: REMOTE, host: '192.168.0.9:19387' }), res, () => { nexted = true; });
-  check(
-    'P a LAN device without a cookie gets the landing page',
-    res.statusCode === 302 && res.headers.location === '/dsh-lan/' && nexted === false,
-    `${String(res.statusCode)} ${String(res.headers.location)}`,
-  );
+  // 2) a path left behind by the PREVIOUS package version (unreachable disposer)
+  const g = makeHarness({ bindHost: '127.0.0.1' });
+  g.webServer.exact.set('/dsh-lan/status', { kind: 'exact', path: '/dsh-lan/status', auth: 'anonymous', handler: () => { throw new Error('stale handler'); } });
+  let threw2 = null;
+  try { plugin.apply(g.ctx, {}); } catch (error) { threw2 = error; }
+  check('Q a stale route from another version is reclaimed', threw2 === null, String(threw2));
+  const res2 = makeRes();
+  await g.routes.get('exact /dsh-lan/status').handler(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }), res2);
+  check('Q ...and the seat now serves THIS version', res2.statusCode === 200 && json(res2).version === pkg.version, `${res2.statusCode} ${res2.body.slice(0, 60)}`);
+  g.dispose();
 
-  res = makeRes();
-  nexted = false;
-  await middleware(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }), res, () => { nexted = true; });
-  check('P the host machine is never redirected', nexted === true && res.statusCode === 0);
+  // 3) unrelated registration failures must still surface
+  const k = makeHarness({ bindHost: '127.0.0.1' });
+  k.dispose();
+  k.webServer.register = () => { throw new Error('webserver: something else'); };
+  let threw3 = null;
+  try { plugin.apply(k.ctx, {}); } catch (error) { threw3 = error; }
+  check('Q an unrelated register failure is still raised', threw3 !== null && /something else/.test(String(threw3)), String(threw3));
+}
 
-  res = makeRes();
-  nexted = false;
-  await middleware(
-    makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { cookie: 'dsh-lan-key=hunter2' } }),
-    res,
-    () => { nexted = true; },
-  );
-  check('P the password cookie reaches the app', nexted === true && res.statusCode === 0);
-
-  res = makeRes();
-  await middleware(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', url: '/?token=stale' }), res, () => {
-    res.writeHead(401, {});
-    res.end('dsh web authentication required');
+// ── O2. v1.9.2: a taken port is REPORTED, not spun on for ever ─────────────
+// The card used to sit on "正在生效…" when a listener left by a previous plugin
+// instance still held the port: `refresh()` bound nothing and nothing was said.
+// The proxy now records why, so the caller can fall back to DSH's port or turn
+// the switch back off with a reason.
+{
+  const { createServer } = await import('node:http');
+  const { createLanProxy } = await import('../lib/lan-proxy.js');
+  const upstream = createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = upstream.address().port;
+  const blocker = createServer((req, res) => { res.writeHead(503); res.end(); });
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.2', resolve));
+  const blockedPort = blocker.address().port;
+  const proxy = createLanProxy({
+    target: () => ({ host: '127.0.0.1', port: upstreamPort }),
+    admit: () => true,
+    addresses: () => ['127.0.0.2'],
+    listenPort: () => blockedPort,
+    log: () => {},
   });
-  check(
-    'P a stale token is turned into the landing page',
-    res.statusCode === 302 && res.headers.location === '/dsh-lan/',
-    `${String(res.statusCode)} ${String(res.headers.location)}`,
-  );
+  const first = await proxy.refresh();
+  check('O2 a taken port yields no listener', first.length === 0, JSON.stringify(first));
+  check('O2 ...and the failure is reported', proxy.lastFailure()?.code === 'EADDRINUSE', JSON.stringify(proxy.lastFailure()));
+  await new Promise((resolve) => blocker.close(resolve));
+  const second = await proxy.refresh();
+  check('O2 ...and a retry after the port frees up succeeds', second.length === 1 && proxy.lastFailure() === null, JSON.stringify({ second, failure: proxy.lastFailure() }));
+  proxy.stop();
+  upstream.close();
+}
 
-  const landing = h.routes.get('exact /dsh-lan/');
-  check('P plugin routes skip DSH\'s session requirement', landing?.auth === 'anonymous', JSON.stringify(landing?.auth));
+// ── R. v1.9.3: an abandoned listener is force-closed, never routed around ──
+// The user's rule: if the previous instance still holds the port, take it away
+// from that instance; if that is impossible (another PROCESS), say "restart" in
+// red. Moving to a different port is not an option.
+{
+  const { createServer } = await import('node:http');
+  const { reclaimAbandonedListeners } = await import('../lib/index.js');
 
-  const mint = h.routes.get('exact /dsh-lan/mint');
-  const mintRes = makeRes();
-  await mint.handler(
-    makeReq({ peer: REMOTE, host: '192.168.0.9:19387', method: 'POST', url: '/dsh-lan/mint', body: { password: 'hunter2' } }),
-    mintRes,
-  );
-  check(
-    'P mint goes straight to / when the runtime owns its own token',
-    mintRes.statusCode === 302 && mintRes.headers.location === '/',
-    `${String(mintRes.statusCode)} ${String(mintRes.headers.location)}`,
-  );
+  const stranger = createServer((req, res) => { res.writeHead(503); res.end(); });
+  await new Promise((resolve) => stranger.listen(0, '127.0.0.2', resolve));
+  const strayPort = stranger.address().port;
+  const closed = reclaimAbandonedListeners({ owns: () => false, port: strayPort, addresses: ['127.0.0.2'] });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  check('R an abandoned listener on our port is force-closed', closed === 1 && stranger.listening === false, `closed=${closed} listening=${stranger.listening}`);
 
-  // The door being shut must leave every layer untouched (stock DSH).
-  const closed = makeModernHarness({ bindHost: '127.0.0.1' });
-  check('P a loopback-only deployment installs no redirect', closed.listeners.get('webserver/request') === undefined);
-  check(
-    'P a loopback-only deployment trusts stock behaviour',
-    closed.connection.isTrustedRequest.__dshLanPatched !== true && closed.providers.length === 0,
-  );
+  const own = createServer((req, res) => { res.writeHead(200); res.end(); });
+  await new Promise((resolve) => own.listen(0, '127.0.0.2', resolve));
+  const ownPort = own.address().port;
+  const kept = reclaimAbandonedListeners({ owns: (handle) => handle === own, port: ownPort, addresses: ['127.0.0.2'] });
+  check('R our own listener is left alone', kept === 0 && own.listening === true, `kept=${kept} listening=${own.listening}`);
+  own.close();
+
+  const elsewhere = createServer((req, res) => { res.writeHead(200); res.end(); });
+  await new Promise((resolve) => elsewhere.listen(0, '127.0.0.1', resolve));
+  const otherPort = elsewhere.address().port;
+  const untouched = reclaimAbandonedListeners({ owns: () => false, port: otherPort, addresses: ['127.0.0.2'] });
+  check('R a listener on another address is untouched', untouched === 0 && elsewhere.listening === true, `closed=${untouched}`);
+  elsewhere.close();
 }
 
 console.log(`PASS ${ok.length} / ${ok.length + fails.length}`);

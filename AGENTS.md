@@ -2,7 +2,7 @@
 
 给后续修改本项目的 AI/开发者：先读完本文件再动代码。这里记录的是**踩过的坑、必须遵守的契约、以及验证方法**，不是项目介绍（介绍见 `README.md`）。
 
-当前基线：**dsh-lan-tool 1.8.0 ↔ DeepSeek Harness 0.2.3-alpha.2**（`runtime.json` 的 `desktopVersion` 可能滞后，以 `app.asar` 内 `dsh/package.json` 的 `version` 为准；2026-11-16 实测 runtime.json 仍写 0.2.2-rc.1，而 asar 已是 0.2.2-rc.3）。本文件的运行时事实均已在 0.2.2-rc.3 的 `app.asar` 内逐文件核对，括号里给的是 asar 内路径（以 `dsh/node_modules/` 开头）。**0.2.0-rc.2 → 0.2.1-rc.2 的破坏性变更见 §3.5（那一条改了整个局域网实现方式）；0.2.2-rc.1 → 0.2.2-rc.3 的变更见 §7 的 1.7.2 条；0.2.2-rc.3 → 0.2.2-rc.4 只有版本对齐（接口逐字节相同），见 §7 的 1.7.3 条；0.2.2-rc.4 → 0.2.2-rc.5 同样只有版本对齐（仅 build commit 常量变化），见 §7 的 1.7.4 条；**0.2.3-alpha.2 重写了认证层（`requestRejection`/`browserAuth` 被 `connection.authentication` 注册表取代），见 §3.6 与 §7 的 1.8.0 条。**
+当前基线：**dsh-lan-tool 1.9.3 ↔ DeepSeek Harness 桌面版 0.2.3 线**（`>=0.2.3-alpha.1 <0.2.4-0`；逐文件核对的是 0.2.3-alpha.2；`runtime.json` 的 `desktopVersion` 可能滞后，以 `app.asar` 内 `dsh/package.json` 的 `version` 为准；2026-11-24 实测 runtime.json 仍写 0.2.2-rc.3，而 asar 已是 `0.2.3-alpha.2`）。本文件的运行时事实均已在 0.2.3-alpha.2 的 `app.asar` 内逐文件核对，括号里给的是 asar 内路径（以 `dsh/node_modules/` 开头）。**0.2.0-rc.2 → 0.2.1-rc.2 的破坏性变更见 §3.5（那一条改了整个局域网实现方式）；0.2.2-rc.3 → 0.2.3-alpha.2 的认证重构（整个门禁换了落点）见 §3.6 与 §7 的 1.8.0 条。**
 
 ---
 
@@ -16,7 +16,7 @@ cordis.patch.yml  bundle 补丁：只有一条 insert 行，**故意不写 webse
 lib/index.js      node 半边（host 平面）：状态文件、防火墙、口令门、/lanapi、/dsh-lan/*、反代的装配与门禁
 lib/lan-proxy.js  局域网反向代理（v1.5.0 起"局域网访问"的实现本体）：按接口地址监听 + HTTP/WS 反代
 lib/client.js     浏览器半边：登录门、设置页「局域网访问」卡片、侧栏锁定按钮、工作区目录选择器（影子）
-lib/landing.html  门后落地页（口令 → /dsh-lan/unlock → /dsh-lan/mint → 干净 /）
+lib/landing.html  门后落地页（口令 → /dsh-lan/unlock → 设 cookie → 干净 /；没有 mint 步骤）
 LICENSE           MIT 许可证（Copyright © 2026 MrMu666）
 README.md / README.en.md   面向用户；**不放更新记录**
 test/loopback-gate.test.mjs   `npm test`（离线，自包含）
@@ -52,22 +52,23 @@ test/lan-proxy-e2e.mjs        **可选**端到端（真 Host + 真代理，会�
 
 - `dsh-plugin-manager` 的 `reconcile()`（`@deepseek-ai/dsh-plugin-manager/lib/types/operations.js`）会把带 `dsh.bundle` 的新依赖自动追加进 `dsh.profile.bundles`。
 - CLI 需要**先退出桌面版**（`requireDesktopProfile` 只检查 profile 有没有初始化过，"fully quit"只是文案；真正的风险是运行中改写 `node_modules` 在 Windows 上被占用）。
+- **Windows 安装报 `EPERM: operation not permitted, rename '…\profiles\<p>\package.json.<随机数>' -> '…\package.json'`（2026-11-16 实测）**：不是插件包损坏，也不是 profile `package.json` 的权限/ACL 问题——实测该文件无独占句柄、ACL 为当前用户完全控制、同目录 `File.Move` 探测成功，且 Windows Defender 实时防护是关闭的。真正原因是**第三方安全软件的实时防护**（本机为 `火绒安全软件`：`HipsDaemon`/`HipsTray` 常驻）在 pnpm 写完 `package.json.<随机数>` 临时文件、准备 rename 覆盖目标的瞬间短暂锁住目标，pnpm 的 manifest 写入没有重试，于是抛出 EPERM。DSH 的 `@deepseek-ai/dsh-atomic-write` 对 Windows 的 `EACCES`/`EBUSY`/`EPERM` 有 8 次退避重试（20→200ms），但 pnpm 自己的 writer 不受这层保护，所以插件和 DSH 代码都没坏。**解法**：把 `<DSH_HOME>\profiles` 加入火绒（或其它安全软件）的信任/排除目录，或临时关闭实时防护后重试；也可完全退出桌面版后用 `dsh plugin --profile desktop add dsh-lan-tool@1.7.2` 安装，装完恢复防护。**不要**手改 profile `package.json`，不要给 pnpm 打补丁，也不要因此给插件加安装脚本。瞬时锁直接重试也可能成功。
 - **刚发布的版本会被 pnpm 的"发布年龄"策略挡住（2026-10-12 实测事故，排查"修了却没生效"先看这条）**：pnpm 默认不安装"太新"的包，而 `dsh-plugin-manager` 只会给**它实际装到的那个版本**在 profile 的 `pnpm-workspace.yaml` 里补一条 `minimumReleaseAgeExclude`。于是当天连着发布 1.4.0 → 1.4.1 → 1.4.2 之后，用户在 Plugins 页输入包名**每次都解析回 1.4.0**（日志现象：`+ dsh-lan-tool ^1.4.0`、`Progress: resolved … reused 1`；证据文件：`<DSH_HOME>/profiles/<profile>/pnpm-workspace.yaml`），看起来就是"新版本没修好"，实际是旧版本被反复装上、重启多少次都一样。
   - **判定**：`pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude` 里有没有目标版本 ＋ 安装日志里的 `^<版本>`。
-  - **解法**：把目标版本加进该名单（如 `- dsh-lan-tool@1.4.2`），或在 Plugins 页/CLI 显式写 `包名@版本`。**发新版并希望用户立刻装到时，先补这一条**，否则对方拿到的还是上一次的版本。
+  - **解法**：该名单里写**不带版本号的包名** `- dsh-lan-tool`（一次覆盖全部版本，见 §5.1 的 2026-11-25 修订），或临时按版本写 `包名@版本`；或在 Plugins 页/CLI 显式写 `包名@版本`。**发新版并希望用户立刻装到时，先补这一条**，否则对方拿到的还是上一次的版本。
   - **作者机 2026-10-14 的现状（重要）**：作者机的 `pnpm-workspace.yaml` 里那 5 条 `dsh-lan-tool@1.4.x` 豁免**已被有意清空**（当时在做彻底卸载）。**因此下次要在作者机装本插件，必须先手动补回 `- dsh-lan-tool@<目标版本>`**，否则 24 小时窗口会把刚发布的版本挡回去 —— 表现就是"明明发了新版，装上的还是旧版"。
-  - **"卸载/安装失败：`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`"与"豁免没生效"是两个不同层次的闸（2026-10-14 实测）**：任何 `install / add / remove` 都会**先拿旧 lockfile 逐条重跑策略**（pnpm 的 lockfile 验证闸），这一步**不认** `minimumReleaseAgeExclude`——所以会出现"09:17 装得上（全新解析，认豁免）、09:48 卸不掉（复检旧 lockfile，不认豁免）"这种自相矛盾的现象，而**包其实在报错前就已经被删掉了**（`node_modules/<pkg>` 已不存在），非零退出码只是复检失败。**解法（实测 exit 0）**：先跑一次 `pnpm install --lockfile-only` 刷新 lockfile 与验证缓存，再重试原命令。日志在 `<profile>/.plugin-manager/logs/operation-*/pnpm.log`（`✓ Lockfile passes…` 与 `✗ Lockfile failed supply-chain policy check` 两行就是判据）。
+  - **"卸载/安装失败：`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`"与"豁免没生效"是两个不同层次的闸（2026-10-14 实测；2026-11-25 补正：这个 lockfile 验证闸**确实会读** `minimumReleaseAgeExclude` —— 只要名单覆盖了 lockfile 里锁着的那个版本就能过，裸包名同理）**：任何 `install / add / remove` 都会**先拿旧 lockfile 逐条重跑策略**（pnpm 的 lockfile 验证闸），这一步**不认** `minimumReleaseAgeExclude`——所以会出现"09:17 装得上（全新解析，认豁免）、09:48 卸不掉（复检旧 lockfile，不认豁免）"这种自相矛盾的现象，而**包其实在报错前就已经被删掉了**（`node_modules/<pkg>` 已不存在），非零退出码只是复检失败。**解法（实测 exit 0）**：先跑一次 `pnpm install --lockfile-only` 刷新 lockfile 与验证缓存，再重试原命令。日志在 `<profile>/.plugin-manager/logs/operation-*/pnpm.log`（`✓ Lockfile passes…` 与 `✗ Lockfile failed supply-chain policy check` 两行就是判据）。
 - **旧的"补丁路径"（把包拷进 `profiles/node_modules` + 正则改 profile 补丁）已随 1.4.0 的安装脚本一起删除，不要恢复**：那套写法必须与 plugin-manager 抢写同一个 YAML 文件，而且在 0.2.0 里 `webServer.register()` 对重复路由直接抛异常。
 - 装/卸载开关也可用 `writePluginEnabled` 的产物（`@deepseek-ai/dsh-plugin-manager/lib/types/patch.js`：按 **id + 可选 name** 匹配 profile 补丁里的覆盖行，匹配不到就**追加**一条 `{id, disabled}`）。所以覆盖行的 `id`/`name` 必须与新包名一致，改名时别只改一半。
 - **升级已有依赖不会重新启用 bundle（2026-10-30 的实机教训）**：`reconcile()` 只把**本次新增**的依赖追加进 `dsh.profile.bundles`；`dsh-lan-tool` 已在 `dependencies` 里时，`add dsh-lan-tool@<新版>` 只更新版本，不会把它加回 bundles。若它曾被移出（例如 DSH 升级后不兼容被跳过/停用），装完新版必须在 Plugins 页重新启用，再完全退出重启。
 
 ### 2.1 本机（作者机）开发循环
 
-本机状态：桌面版 **0.2.2-rc.3**（2026-11-16 的 nightly 更新；`~/.dsh/dsh-runtimes/.../runtime.json` 仍写 0.2.2-rc.1，是旧缓存），`DSH_HOME=C:\Users\MyBook\.dsh`，活动 profile = `desktop`（`profiles/` 下只有它）。**端口不再是 19387**：0.2.1 的桌面启动器传 `--port 0`（由 OS 分配），所以每次启动的端口都不同 —— 要连它请从窗口标题、日志或 `/dsh-lan/status` 的 `port` 取当前值（本文档里出现 `19387` 的地方都是离线自测的固定桩端口，不是线上值）。
+本机状态：桌面版 **0.2.3-alpha.2**（2026-11-23 的 nightly 更新；`~/.dsh/dsh-runtimes/.../runtime.json` 仍写 0.2.2-rc.3，是旧缓存），`DSH_HOME=C:\Users\MyBook\.dsh`，活动 profile = `desktop`（`profiles/` 下只有它）。**端口不再是 19387**：0.2.1 的桌面启动器传 `--port 0`（由 OS 分配），所以每次启动的端口都不同 —— 要连它请从窗口标题、日志或 `/dsh-lan/status` 的 `port` 取当前值（本文档里出现 `19387` 的地方都是离线自测的固定桩端口，不是线上值）。
 
 **版本闸门（0.2.1 新增，先看这条再决定 `package.json` 怎么写）**：`dsh-app-boot` 的 `unmetRequirements()` 只校验**两处** —— 有 `engines.dsh` 时**只**看它（peer 全部忽略），否则逐个检查 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的 `peerDependencies`；比较用 `semver.satisfies(..., { includePrerelease: true })`。不满足时 plugin-manager 会以 `incompatible-version` 拒绝安装/启用，要用 `dsh plugin --profile <p> allow-version <pkg@ver> --dsh-version <rt> --accept-risk` 授权。
 
-**1.6.0 起本插件是"刻意钉死版本"的**（用户 2026-10-26 的要求："仅兼容当前版本号"）：当前 `package.json`（1.8.0）写的是 `"engines": { "dsh": "0.2.3-alpha.2" }`（**精确值，不是范围**）。因为插件直接改写 `connection`/`webServer` 的内部行为，跨版本无法保证；这条闸就是"DSH 升级后必须先发新版插件"的机制。⇒ **DSH 一升版，插件就会以 `incompatible-version` 装不上/起不来**，这是设计而非 bug；发新版时同步改 `engines.dsh`、`dsh.compatibility`（同一条）与 README 的版本声明。**不要**再给 `peerDependencies` 加具体范围（有 `engines.dsh` 时 peer 根本不参与判定，加了只会误导）。`dsh.compatibility.*` 仍是**纯元数据**（全 asar 无消费点），真正的闸只有 `engines.dsh`。
+**1.6.0 起本插件是"刻意钉死版本"的**（用户 2026-10-26 的要求："仅兼容当前版本号"）：当前 `package.json`（1.9.3）写的是 `"engines": { "dsh": ">=0.2.3-alpha.1 <0.2.4-0" }`（**范围，只覆盖 0.2.3 整条线**；上界必须写 `<0.2.4-0`，写 `<0.2.4` 会把 0.2.4 的 prerelease 也吃进来）。范围只决定"能不能装"，"能不能用"由运行时自检决定（见 §3.6）。因为插件直接改写 `connection`/`webServer` 的内部行为，跨版本无法保证；这条闸就是"DSH 升级后必须先发新版插件"的机制。⇒ **DSH 一升版，插件就会以 `incompatible-version` 装不上/起不来**，这是设计而非 bug；发新版时同步改 `engines.dsh`、`dsh.compatibility`（同一条）与 README 的版本声明。**不要**再给 `peerDependencies` 加具体范围（有 `engines.dsh` 时 peer 根本不参与判定，加了只会误导）。`dsh.compatibility.*` 仍是**纯元数据**（全 asar 无消费点），真正的闸只有 `engines.dsh`。
 
 ```powershell
 $src='D:\DeepSeek\dsh-LAN'; $dst='C:\Users\MyBook\.dsh\profiles\desktop\node_modules\dsh-lan-tool'
@@ -113,7 +114,7 @@ Get-FileHash "$src\lib\client.js","$dst\lib\client.js" | Format-Table   # 逐个
 
 官方 `dsh-client-ui-directory-picker-browse` 注入的就是 `uiWorkspace`。**目录枚举/新建目录调用必须走 `uiWorkspace`**，`workspaces` 只能作为旧版回退（`pickerBrowse()` 就是按这个顺序取的）。
 
-**v1.5.8 的唯一例外（先读这条再改选择器）**：DSH 0.2.1 起 Host 必须绑回环，`dsh-host-directory-picker-auto` 因此**只组合 `native`**（`bindHost` 是回环 + win32/darwin ⇒ native；只有 `allowsRemoteAuthorities` 才 browse）。也就是说 `directoryPicker/list` 这条远端方法**根本不存在**，`uiWorkspace.listDirectory()` 永远答 `directory-picker/unavailable`——插件影子出来的 `directoryFlow` 对话框如果还调它，"新建工作区"就会报"无法打开文件夹 … directory browse failed"。所以对话框的**第一数据源是本插件自己的 `/dsh-lan/fs/list` 与 `/dsh-lan/fs/mkdir`**（node 半边用 `opendir`/`mkdirSync` 实现，返回与官方 `DirectoryListing` 相同的形状），拿不到（404 = 旧 node 半边）才回退 `uiWorkspace`。这两个路由和别的 LAN 端点同一道门：`lanFileAccess()` = 主机自己 / 口令持有者 / mint 出来的浏览器会话——代理对 `/dsh-lan/*` 是无条件放行的（落地页要用），所以门必须做在路由里。**命名空间里的未知子路径由 `/dsh-lan/fs` 前缀路由回 JSON 404（1.6.0）**：0.2.1 起（含 0.2.2-rc.3）的 `frontend-static` 占了 webserver 的 **fallback 席位**，没被路由命中就回 SPA 的 `200 text/html`，客户端再也分不清"旧半边没有这个端点"和"这是一个页面"；`webServer.match()` 先查 exact 表再按最长前缀匹配，所以前缀不会盖住上面两条 exact 路由。
+**v1.5.8 的唯一例外（先读这条再改选择器）**：DSH 0.2.1 起 Host 必须绑回环，`dsh-host-directory-picker-auto` 因此**只组合 `native`**（`bindHost` 是回环 + win32/darwin ⇒ native；只有 `allowsRemoteAuthorities` 才 browse）。也就是说 `directoryPicker/list` 这条远端方法**根本不存在**，`uiWorkspace.listDirectory()` 永远答 `directory-picker/unavailable`——插件影子出来的 `directoryFlow` 对话框如果还调它，"新建工作区"就会报"无法打开文件夹 … directory browse failed"。所以对话框的**第一数据源是本插件自己的 `/dsh-lan/fs/list` 与 `/dsh-lan/fs/mkdir`**（node 半边用 `opendir`/`mkdirSync` 实现，返回与官方 `DirectoryListing` 相同的形状），拿不到（404 = 旧 node 半边）才回退 `uiWorkspace`。这两个路由和别的 LAN 端点同一道门：`lanFileAccess(ctx, req, peer)` = 主机自己 / 口令持有者 / DSH 已认证的 Peer——代理对 `/dsh-lan/*` 是无条件放行的（落地页要用），所以门必须做在路由里。**命名空间里的未知子路径由 `/dsh-lan/fs` 前缀路由回 JSON 404（1.6.0）**：0.2.1 起（含 0.2.2-rc.3）的 `frontend-static` 占了 webserver 的 **fallback 席位**，没被路由命中就回 SPA 的 `200 text/html`，客户端再也分不清"旧半边没有这个端点"和"这是一个页面"；`webServer.match()` 先查 exact 表再按最长前缀匹配，所以前缀不会盖住上面两条 exact 路由。
 
 ### 3.3 插槽（slot）机制要点
 
@@ -126,7 +127,7 @@ Get-FileHash "$src\lib\client.js","$dst\lib\client.js" | Format-Table   # 逐个
 ### 3.4 `lib/client.js` 的结构性约束
 
 - 所有 `props.listDirectory(...)` 调用**必须**走 `callListDirectory()`：它把「方法不存在」这类同步 TypeError 转成 rejected promise，避免在 render 阶段（children 是急切构造的）炸掉整个 slot entry。加新调用点时照抄。
-- **移动端布局适配已整体删除（1.7.0），1.7.3 起以「插件自有、可开关」的形态回来**：官方 0.2.2 自带窄屏布局（<768px 模态抽屉、<1024px 自动折叠、折叠屏 `device-posture`、软键盘与 `visualViewport` 处理），插件不再注入触控 CSS、鲸鱼按钮、滑动/长按手势、Enter→换行或焦点守卫。**不要**把这些加回来；手机端的问题先确认是不是官方布局本身。1.7.3 只加了一层**范围严格受限**的移动适配，并且必须同时满足三条：①只写本插件自己的 `.dshLanP_*` / `#dshLanGate` 选择器（绝不碰官方或别的插件）；②每条规则都以 `body.dsh-lan-mobile-ui` 开头；③这个 body 类只由设置卡片的「移动端 UI 适配」开关（`mobileUiEnabled`，缺省为开）控制。`npm test` 的 H 段已静态锁定这三点——不要"顺手简化"成无条件 CSS。
+- **移动端布局适配已整体删除（1.7.0）**：官方 0.2.2 自带窄屏布局（<768px 模态抽屉、<1024px 自动折叠、折叠屏 `device-posture`、软键盘与 `visualViewport` 处理），插件不再注入触控 CSS、鲸鱼按钮、滑动/长按手势、Enter→换行或焦点守卫。**不要**把这些加回来；手机端的问题先确认是不是官方布局本身。唯一的移动相关代码是**本 fork 保留的「移动端 UI 适配」开关**（`mobileUiEnabled`，缺省为开）：只写本插件自己的 `.dshLanP_*` / `#dshLanGate` 选择器，每条规则都以 `body.dsh-lan-mobile-ui` 开头，由设置卡片的开关控制；口令门在 `pointer: coarse` 下不自动聚焦也跟随该开关（见 §3.6）。合并上游 1.9.x 时必须保留它（`npm test` 的 H2 段锁定）。
 - 输入框仍是 shell 的 Lexical contenteditable，但按键/焦点行为完全归官方（Plain Enter 发送、Shift+Enter 换行、IME 组词 Enter 上屏）；插件既不 patch `keydown` 也不 patch `HTMLElement.prototype.focus`。
 - `installLanFetchReroute()` 包了全局 `window.fetch`（`lanFetchWrapped` 幂等标记），它是**唯一**的传输钩子：0.2.1 起（含 0.2.2-rc.3）的 connection handle 是 `{ interactions, openWebSocket, isLoopback, generation, state, rpc, reconnect, registerGenerationSource, start }`，**没有 `api`、也没有 `postJson`**（1.6.0 删掉了包 `connection.api.postJson` 的 `wrapApi`——它只会静默 no-op，留着是误导）。所有远端调用（含官方生成的命名空间）都走 `window.fetch`，所以这一层就够；新增网络调用不要绕过 `clientIsLocal()` 判断（主机自己必须走原生路径，见 §3.6）。
 - 局域网浏览器上**官方设置栈不可用是有意为之**：`dsh-client-ui-settings` 的 `persistence` 在 `apply()` 里按 `ctx.remote.$host.isLoopback` 取一次性常量，多个对象在**构造期**就据此决定是否 `subscribe`/`derive`，而 `dsh-client-locale` / `dsh-client-ui-chat` 的 README 明说这是 deliberate。**不要**试图"翻开关"（1.3.x 的 `lanHostMode()` 就是这么干的，已删）；卡片文案已改为"设置项请在主机上修改"。
@@ -167,20 +168,15 @@ Get-FileHash "$src\lib\client.js","$dst\lib\client.js" | Format-Table   # 逐个
 - **`/lanapi` 重入必须传 peer**（v1.5.7）：`connection.createSharedFetchHandler("/api").fetch(request)` 少一个参数时，通道分发读 `peer.signal` 直接抛 `gateway/internal: Cannot read properties of undefined (reading 'signal')` —— 表现为"设置页里所有依赖远端命名空间的东西都报不可用"（内置插件页就是一句 `插件暂时不可用。`）。正确写法是 `.fetch(request, connection.browserPeer)`。
 - **版本握手**：`/dsh-lan/status` 报 `version`，客户端请求带 `x-dsh-lan-client`；不一致说明"装了没重启"（node 半边没换代码），客户端在设置卡片与控制台写明、服务端 log 一行。
 - 口令门拒绝时会打一行去重日志 `password gate: … — peer=… is not an address of this machine (host=…)`：万一主机又被挡住，这行日志直接指出被判成"非本机"的 peer/host（1.4.0 时这种事故在日志里是完全静默的）。
-- **0.2.3-alpha.2 的认证层（1.8.0 重写，改这块前必读）**：`connection` 不再有 `requestRejection` / `browserAuth` / `authenticatedUrl`。新形状是
-  - `connection.isTrustedRequest(request)`：Host/Origin 来源策略（仍然只看头，不看 TCP 对端）；本插件把「本机对端 + 门开着」的请求判为可信，这样代理转发时保留的局域网 authority 不会被 403；
-  - `connection.authentication.register({ authenticate(request) => Peer | undefined })`：按注册顺序取第一个返回 Peer 的验证器。本插件注册一个「门开着 + 请求带口令（头或 `dsh-lan-key` cookie）→ `connection.browserPeer`」的验证器，`admit()`、索引页、WebSocket upgrade 全都走它，**不需要再替换 `admit`/`isTrusted`**；
-  - 索引页由官方 `remote-connection`（alpha.2 新插件）的 `/` 路由渲染：显式 `auth: "anonymous"` 后在 handler 里重新调 `connection.authentication.authenticate(facts)`，所以验证器返回 Peer 就得到 SPA，返回空就得到「Connect to this Host」登录页（401）；
-  - 重定向到落地页改在 `webserver/request` 中间件里（`ctx.on(..., { prepend: true })`）：非本机、非代理本机、`GET /`、没有本插件 cookie → 302 `/dsh-lan/`；带 `?token=` 时仍让官方 token 流程跑，只把它的 401 改写成落地页。
-  - **身份比较不能再用对象 `===`**：alpha.2 的 `ctx.get("connection")` 每次返回新的 wrapper，`fenceModern` 用 `connection.__dshLanFenceId` 记号去重（否则每个 `/dsh-lan/status` 轮询都会重新注册一遍验证器）；`fenceInstalled()` / `/dsh-lan/diag` 的 `fence` 字段也用这个记号。
-  - **cookie 读取要兼容两种 headers**：`/` 路由交给验证器的是 WHATWG `Request`（`Headers` 实例），`headers.cookie` 是 `undefined`；`headerOf()` 统一支持普通对象与 `Headers`。
-  - `/dsh-lan/mint` 在 alpha.2 只是 302 到 `/`（落地页自己已经写好 `dsh-lan-key` cookie，验证器直接认它）；旧版仍有 `connection.authenticatedUrl` 时保持原来的 token 兑换。
-  - 本插件注册的路由必须带 `auth: "anonymous"`：alpha.2 命名路由默认 `required`，否则局域网设备在落地页之前就被 401。
-- **旧版闸门（0.2.2-rc.x，仍保留在代码里作回退）**：`connection.requestRejection(request)`（`@deepseek-ai/dsh-client-connection/lib/index.js`：Host/Origin 围栏 + 浏览器会话），`admit()` 调它，RPC 路由与 fetch/WS 处理器都走 `admit` ⇒ 直接替换实例方法即可覆盖全部入口。
-- `browserAuth.authorizeIndex(req, res, secure = false)` 只认 `GET /` 上的 token；兑换成功写 authority 绑定的 `HttpOnly; SameSite=Strict` cookie 并 303 到 `./`。**0.2.1 起（含 0.2.2-rc.3）第 3 个参数是官方的**（`HostConnectionService.authorizeIndex` 传 `webServer.protocol === "https:"`，BrowserAuth 用它决定 cookie 的 `Secure`）：我们的 `patchedAuthorize` 必须原样转发它（1.6.0 起已转发；1.5.9 只传两个参数，HTTP 部署无影响、TLS 部署会把 cookie 降级成非 Secure）。`connection.authenticatedUrl(base)` 给 URL 挂进程 token（token 是**进程内存**随机值，磁盘上不存在）。
-- **桌面壳的启动握手绝不能被 `patchedAuthorize` 短路（1.4.5 的教训，改 `patchedAuthorize` 前必读）**：桌面端启动时 `main.js` 的 `authenticateWebHost()` 会 `fetch(ready.url, { redirect:"manual" })` 并**要求 `status === 303 && set-cookie !== null`**，否则抛 `Error: Desktop Host authentication failed`，主进程弹出"DeepSeek Harness is unavailable"对话框（第三个按钮是"禁用第三方插件，备份 profile 补丁并重启"）。而 1.4.1–1.4.4 的 `patchedAuthorize` 写的是 `if (local) return true` —— **主机自己一律直接放行**，于是壳拿到的是 `200 + text/html`（走 `frontend-static` 的 `serveStatic()` 直接下发 SPA），启动必失败。触发条件是"**局域网开**的时候重启桌面端"：`boundToAllInterfaces(ctx)` 为真才装这道闸，而这个覆盖块**持久化在 profile 补丁里**，所以**每一次**启动都会失败，用户只能点那个"禁用第三方插件"按钮（它会把 LAN 块一起删掉）才能进应用 —— 进去后再开 LAN，下次启动又坏，表现为"反复发作"。**现行契约（1.4.5）**：本机分支里，`GET /` 且 `searchParams.has("token")` 时**必须委派** `origAuthorizeIndex.call(browserAuth, req, res)`，让它自己判 `303`/`401`；其余本机请求仍 `return true`。这个让渡是安全的：带进程 token **就等于**是主机（token 只在进程内存里），伪造 token 由官方 `tokenMatches()` 直接 401。**口令闸 `requestRejection` 一行都不用动**（它对本机从来都是 `return undefined`）。回归断言见 `test/loopback-gate.test.mjs` N 段。
-- **`ensureFencePatched` 的重入护栏必须同时比 connection 与 browserAuth**（1.4.5）：只比 `wrap.connection === connection` 时，若将来出现"同一个 connection 换了一个已打补丁的 browserAuth"，`origAuthorizeIndex` 会捕获到 `patchedAuthorize` 自己，形成嵌套委派（先 303 再被 `serveStatic` 写 200）——正是上面那个崩溃以更难查的形态复现。当前 cordis 把二者成对重建，所以到不了，但护栏要挡住这个方向。
-- 官方围栏 `isTrustedApiRequest` 只在 loopback 或命中 `trustedHosts` 时放行，而 `trustedHosts` 是**启动时采样一次**的 LAN 字面量（换 IP/后开开关都可能过期）；本插件用口令门在 `requestRejection` 层放行，因此不依赖它（这也是 `/lanapi` 至今保留的原因之一）。
+- **0.2.3-alpha.1 起只有一个准入路径（改门禁前必读）**：`路由 auth（缺省 required）→ webserver/authorize（bail）→ connection.isTrustedRequest()（Host/Origin 围栏）→ connection.authentication.authenticate()（凭据 → Peer）`。`requestRejection` / `browserAuth` / `authorizeIndex` / `authenticatedUrl` / `isTrusted` / `admitConnection` **全部移除**（官方指南归档在 `upgrade-guide/v0.2.2-rc.2/connection-page-peer`，但按 tag 核对：rc.3、rc.4 仍是旧 API，实际落地在 0.2.3-alpha.1）。本插件只包这两个**公开实例方法**：`isTrustedRequest(request)`（门口：本方代理盖了戳且门开着 ⇒ `true`）与 `connection.authentication.authenticate(request)`（凭据：戳 + 口令 ⇒ `{ peer: connection.browserPeer }`，即 DSH 自己浏览器会话返回的那个 owner Peer）。`admit()` 依次调用这两者，所以**不要再单独 patch `admit`**；`webserver/authorize` 的监听器也是读实例方法，同样被覆盖。
+- **判据是"戳"，不是对端地址**：`webserver/authorize` 交给监听器的是 facts 对象，`socket` 只有 `{ destroyed }`、**没有 remoteAddress**，所以 `isLocalRequest()` 在那里不可能工作。改用 `viaProxy()`：`lib/lan-proxy.js` 每进程随机生成 `x-dsh-lan-via`，转发时**先删客户端自带的同名头**再盖自己的章；`viaProxy()` 同时认 node headers 对象与 WHATWG `Headers`。**伪造 `Host: 127.0.0.1` 已经没有意义**（围栏不再看 Host）。
+- **直连部署的兼容**：`dsh web --host <lan-ip>`（没有代理、没有戳）仍可用口令，但只在 `origIsTrusted(request) === true` 时——即 DSH 自己已经承认那个 authority（监听器自己的绑定地址）。伪造的 Host 拿不到 Peer。
+- **每条路由都必须声明 `auth`**：`WebRoute.auth` 缺省是 `required`，而 `anonymous` **仍会先过围栏**。所以 `/dsh-lan/status`、`/dsh-lan/configure`、`/dsh-lan/unlock`、`/dsh-lan/`、`/dsh-lan/diag`、`/dsh-lan/fs/list`、`/dsh-lan/fs/mkdir` 与 `/dsh-lan/fs` 前缀全部写明 `auth: "anonymous"`，真正的门禁在各 handler 里（`isHostOnlyRequest()` / `hasLanCredential()` / `lanFileAccess(ctx, req, peer)`）；`/lanapi` 保持缺省（required），因为它的 handler 需要一个真 Peer。
+- **口令就是凭据，mint 已删除**：`connection.authenticatedUrl` 不存在了，落地页 `unlock` 成功后直接 `location = "/"`；`dsh-lan-key` cookie 由 `authenticate` 直接认，SPA 的 fetch 与 WebSocket 都会带上它。`?token=` 在代理处被 `stripTokenFromRequest()` 剥掉——DSH 的 token provider 在**路由之前**拦截 `GET /?token=`，旧书签不剥就是一行 401 纯文本。
+- **桌面壳握手已换（1.8.0 起与 HTTP 无关）**：0.2.3 的桌面端改成 IPC 传 secret + `dsh-desktop-session` cookie + `DesktopAuthentication` provider（`dsh-host-authentication-desktop`）。1.4.5 那条"`patchedAuthorize` 绝不能被短路"的历史包袱**自动消失**，`patchedAuthorize` 本身也不存在了，别再按旧记录去找。
+- 客户端 `local` 仍是**peer 语义**（经代理的局域网设备也拿到 loopback 对端 ⇒ `local: true`），所以"能不能改设置"看 `hostOnly`（`isLocalRequest && !viaProxy`）。落地页的"主机直接进"快捷方式必须判 `hostOnly`：判 `local` 会让局域网设备在 `/` 与落地页之间来回跳（1.7.x 的隐藏 bug，1.8.0 修）。
+- **重入护栏**：`fenceWraps` 同时记 `connection` 与 `authentication` 两个身份；只比 `connection` 会在"同一个 connection、换了一个 authentication 实例"时把补丁叠两层。
+- 官方围栏 `isTrustedApiRequest` 只在 loopback 或命中 `trustedHosts` 时放行，而 `trustedHosts` 是**启动时采样一次**的 LAN 字面量（换 IP/后开开关都可能过期）；本插件用口令门在 `isTrustedRequest` 层放行，因此不依赖它（这也是 `/lanapi` 至今保留的原因之一）。
 - `/lanapi`（前缀路由 + 客户端 `/api`→`/lanapi` 改写）在 0.2.0 已**不是必需**（没有按方法的 loopback 专属层），属**可选简化项**；删它需要一次端到端局域网验证（把走它的官方界面都过一遍），**没做那次验证前保留**。
 - HMR 让"改开关即时生效"成立，但有前提：`dsh-hmr` 要求进程带 `--expose-internals`、`profileContext` 已 provide、且 `appReady` 就绪（桌面启动器实测满足；其它启动路径未验证）。卡片保留"正在生效"提示，未生效时提示重启。
 
@@ -201,7 +197,7 @@ Get-FileHash "$src\lib\client.js","$dst\lib\client.js" | Format-Table   # 逐个
 
 ### 4.1 离线自测（首选，不需要装插件）
 
-**仓库里已有一份可直接跑的回归测试**：`test/loopback-gate.test.mjs`（`npm test`，约 1 秒，**297 项断言**）。它锁定三条硬规则：**①主机自己永不被口令门拦、局域网设备必被拦**（主机 4 种对端 × 6 种 Host 全放行、局域网对端伪造 `Host: 127.0.0.1` 仍 403、`configure` 只认主机、`/lanapi` 对无 key 设备 403；客户端侧从真实源码切出 `isLoopbackHostname`/`detectLocalClient`/`shouldGate` 动态跑，覆盖 `[::1]` 带方括号、旧服务端无 `local`、缺字段、探测失败、版本不一致——一律不许挂 gate）；**②防火墙状态不许撒谎**（打桩 `netsh` 与 PowerShell 输出，断言"我们自己的规则 / 系统弹窗建的规则（同程序）/ 别人的 Any 端口规则（不算）/ 端口列表与区间 / UDP 不算 / 有局域网设备连入过"六类判定，外加规则名乱码回退、超长截断）；**③移动端适配范围受控**（1.7.0 删除旧的全局适配；1.7.3 起只允许 `body.dsh-lan-mobile-ui` 前缀的插件自有规则，且 `inject` 不含 `layout`）。另有版本一致性（两处 `PLUGIN_VERSION` = package.json）、中文文案转义解码、以及"重绑期的网络错误被当成预期"的静态断言。**改 `lib/index.js` 的门禁/防火墙判定、或 `lib/client.js` 的 gate/目录选择器之前，先跑它**。
+**仓库里已有一份可直接跑的回归测试**：`test/loopback-gate.test.mjs`（`npm test`，约 1 秒，**298 项断言**）。它锁定三条硬规则：**①主机自己永不被口令门拦、局域网设备必被拦**（非代理请求一律交回 DSH 自己的围栏；只有"本方代理盖了戳"的请求才被信任，且只有"戳 + 口令"才拿到 owner Peer；未盖章的请求即使带对口令也拿不到；错口令/无口令一律回落 DSH；直连部署只在 DSH 自己承认的 authority 上认口令；`configure` 只认主机、`/lanapi` 对无 key 设备 403；客户端侧从真实源码切出 `isLoopbackHostname`/`detectLocalClient`/`shouldGate` 动态跑，覆盖 `[::1]` 带方括号、旧服务端无 `local`、缺字段、探测失败、版本不一致——一律不许挂 gate）；**②防火墙状态不许撒谎**（打桩 `netsh` 与 PowerShell 输出，断言"我们自己的规则 / 系统弹窗建的规则（同程序）/ 别人的 Any 端口规则（不算）/ 端口列表与区间 / UDP 不算 / 有局域网设备连入过"六类判定，外加规则名乱码回退、超长截断）；**③移动端适配确实已删除**（静态断言：无 `mobileAdapt`/鲸鱼/滑动/长按/Enter 改写，`inject` 不再含 `layout`）。另有版本一致性（两处 `PLUGIN_VERSION` = package.json）、路由 `auth` 声明（8 条 `anonymous` + `/lanapi` 保持 required）、`?token=` 剥除、代理 `rewrite` 钩子、中文文案转义解码、以及"重绑期的网络错误被当成预期"的静态断言。**改 `lib/index.js` 的门禁/防火墙判定、或 `lib/client.js` 的 gate/目录选择器之前，先跑它**。
 
 其余场景（迁移/开关/路由）按下法自测：
 
@@ -209,9 +205,9 @@ node 半边可以直接在 Node 里跑：`DSH_HOME` 指向**临时目录**，把
 
 - **迁移**：预置旧 install/toggle 块 → `apply()` → 断言块被剥除、用户条目保留、YAML 仍可解析、`legacyCleanupDone` 落盘、二次 apply 不重写文件；
 - **开关**：`configure({enabled:true})` → 断言补丁里**恰好一条** `- id: webserver` 且五键齐全；来回切三次后仍只有一条；关掉后该行消失且 YAML 合法；
-- **门禁**：把 mock 的 `webServer.host` 切到 `0.0.0.0`，直接调 `connection.requestRejection(...)`，断言「无口令 403 / loopback 放行 / 伪造 `Host: 127.0.0.1` 被拒 / 正确口令（头或 cookie）放行」；
+- **门禁**：把 mock 的 `webServer.host` 切到 `0.0.0.0`，直接调 `connection.isTrustedRequest(...)` 与 `connection.authentication.authenticate(...)`，断言「非代理请求一律委派 / 盖章通过围栏 / 盖章+口令拿到 browserPeer / 错口令回落官方 / 未盖章即使口令对也回落」；
 - **`[]` 占位符**：profile 补丁只有 `[]` 时开关仍要产出合法 YAML，关掉后回到 `[]`；
-- **路由**：unlock（含限流）、mint（302 到 token URL）、landing、`/lanapi` 口令门、`configure` 仅 loopback。
+- **路由**：unlock（含限流）、landing（无 mint）、`/dsh-lan/fs/*`、`/lanapi` 口令门、`configure` 仅主机；以及每条路由的 `auth` 声明。
 
 YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉眼：
 `yaml.parse(text, { customTags: [{ tag: "tag:yaml.org,2002:js", resolve: (v) => v }] })`。
@@ -240,7 +236,8 @@ YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉
 
 - 在 `%TEMP%` 建一个一次性 `DSH_HOME`，profile 文本文件从线上 profile **复制**，`node_modules/dsh-lan-tool` 用 **junction 指向仓库工作树**（所以测的就是当前代码，不需要安装/发布），并把 `dsh-lan-tool` 追加进 `dsh.profile.bundles`；
 - 写 `dsh-lan.json` 时**删掉真实口令**（`passwordHash`/`salt`），只置 `lanEnabled: true`，口令由测试自己在启动后从**主机侧**调 `/dsh-lan/configure` 设一个新值 —— 所以这个测试不需要、也拿不到用户的口令；
-- 用 §7 1.4.5 那条"假 main 进程"手法启动真 Host（`ELECTRON_RUN_AS_NODE=1` + `--expose-internals` + asar 内的 `dsh-desktop-host`），收到 `ready` 后按顺序验证 37 项：代理起来且 DSH 仍在回环 / 无凭据的 `/` 302 到落地页、`/api` 403 / 落地页可达 / 错口令拒、对口令过 / mint 302 到**局域网 authority** 的令牌 URL / 令牌兑换 303 + 绑定该 authority 的 cookie / 带 cookie 能拿到 SPA / **补丁里始终没有 `webserver` 覆盖**；
+- 用 §7 1.4.5 那条"假 main 进程"手法启动真 Host（`ELECTRON_RUN_AS_NODE=1` + `--expose-internals` + asar 内的 `dsh-desktop-host`），**并按 0.2.3 的约定扮演桌面壳**：进程一起来就生成 43 字符 base64url secret、经 IPC 发 `{type:"desktop-auth", secret}`（重复发送是硬失败，已加幂等守卫），收到 `{type:"ready", url}` 后把 `dsh-desktop-session=<secret>` 当宿主凭据。之后按顺序验证 **45 项**：宿主凭据被接受且缺凭据时确实 401 / 代理起来且 DSH 仍在回环 / `enforcement === "full"`（两方法补丁真的装上了）/ 无凭据的 `/` 302 到落地页、`/api` 403 / 落地页不再调用 mint / **无凭据也能取到 `manifest.webmanifest` 与 `icon-192.png`**（浏览器抓 manifest 时**不带 cookie**，代理挡了就等于 PWA 装机静默失效）/ 错口令拒、对口令过 / **只带 `dsh-lan-key` 就能拿到 SPA、RPC 与 WebSocket 101，且断线后可重连** / 旧 `?token=` 对有口令者被剥掉、对其他人回落地页 / 主机专用端点拒绝代理请求 / `/lanapi` 两侧一致 / **补丁里始终没有 `webserver` 覆盖** / 钉住的 LAN 端口生效且换端口后栅栏仍是 full；
+- 加 `DSH_E2E_BROWSER=1` 会再跑一段**真无头 Chrome**（CDP）检查：同一台机器上 `local/desktop`、`lan/desktop`、`lan/phone`(390px) 三个 origin 各开一个 target，采样控制台异常、失败请求、≥400 响应与 WebSocket 帧。**判据是三个 origin 都 `console=0 exceptions=0 failed=0 bad=0`、WS 握手 101 且收到会话帧、`hasGate=false`、`hasComposer=true`，并打印 `local vs lan identical`**（手机端 `sidebarCollapsed=true` 是官方窄屏抽屉，不是缺陷）。2026-11-25 实测：local/lan 文本一致（textLen 110/110）、三者各收到 38 KB 会话帧；**正是这一段抓出了 manifest 的 403**；
 - 收尾会**优雅关闭**子进程（IPC `shutdown` → 5 秒后 SIGKILL 兜底）：直接 `kill()` 在 Windows 上会留下孤儿 Host，而它还占着局域网监听端口，下一次运行就会撞车（踩过一次）。
 
 **改 `lib/lan-proxy.js`、`makeLanAdmit()`、或任何与代理装配相关的代码后，跑它**（`npm test` 只覆盖代理的传输与门禁语义，跑在 `127.0.0.2` 上，不进真 Host）。
@@ -258,12 +255,13 @@ YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉
 - **写任何 `webserver` 覆盖**（0.2.1 起这是硬红线：通配被 schema 拒绝而 `webserver` 是 required ⇒ 整个应用起不来；具体非回环地址又会打断桌面壳的 127.0.0.1 握手。见 §3.5）。
 - **按 `ctx.webServer.host === "0.0.0.0"` 判断开关状态**（0.2.1 起不可能成立；开关的意愿在 `dsh-lan.json` 的 `lanEnabled`，实况是"代理在听"）。
 - **把 `admit` 之外的门禁塞进代理**（路径策略只该在 `makeLanAdmit()` 一处；代理模块自身不做任何策略判断，这样它才能被单测驱动）。
-- **忘了令牌兑换的豁免**：mint 流程的最后一跳是 `GET /?token=…` 打到代理上，若门禁只认 cookie，局域网登录就永远完不成（`test/lan-proxy-e2e.mjs` 就是这么抓到的）。
+- **忘了把 `?token=` 剥掉**：DSH 0.2.3 的 token provider 在**路由之前**拦截 `GET /?token=`，局域网端已经不需要它；代理不剥（`stripTokenFromRequest`），旧书签就是一行 401 纯文本（1.7.1 用另一条路修过同一个现象）。
+- **以为局域网端还需要 DSH 的会话 cookie**：1.8.0 起口令就是凭据（`authenticate` 直接返回 `browserPeer`），落地页不 mint、`/dsh-lan/mint` 已删除；`/` 能不能打开取决于代理门口的 `dsh-lan-key` cookie。
 - 用 `config.profile ?? "web"` 去找 profile 补丁（必须用 `profileContext`）。
 - 手工编辑 profile 补丁里的受管块，或手工恢复安装脚本那套"正则改 YAML"（补丁里现在**不该**有任何本插件的块；`clearLanBlock()` 只负责清理历史遗留）。
 - 试图在局域网页面上"解锁"官方设置栈（`settingsScope` 已不存在，见 §3.4）。
 - **擅自改作者机已安装的插件或替他安装/升级**：作者只授权改仓库代码与 profile 的 `minimumReleaseAgeExclude`；升级由他自己做。要在真机验证就用 §4.4 的隔离方式（junction 到仓库的临时 profile）。
-- **在官方已适配移动端后重新注入全局移动端布局/触控补丁**（0.2.2 起官方自带 <768px 抽屉、折叠屏姿态、软键盘处理；1.7.0 已整体删除 `mobileAdapt`，不要再恢复鲸鱼按钮、滑动开合、长按菜单或 Enter→换行）。1.7.3 的移动适配是例外且必须保持"插件自有 + 开关控制"，见 §3.4。
+- **在官方已适配移动端后重新注入移动端布局/触控补丁**（0.2.2 起官方自带 <768px 抽屉、折叠屏姿态、软键盘处理；1.7.0 已整体删除 `mobileAdapt`，不要再恢复鲸鱼按钮、滑动开合、长按菜单或 Enter→换行）。
 - **让插件依赖 `layout` 服务**（它只为移动端侧栏开关存在；1.7.0 起已从 `exports.inject` 与 `dsh.client.inject` 两处移除）。
 - 在 README 里堆更新记录或维护须知（约定：README 只作为用户文档；变更与踩坑写进本文件第 7 节或 commit）。
 
@@ -290,7 +288,7 @@ YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉
 - `npm trust list` 本身也要 2FA（同样是 EOTP），**不能**当无凭据的只读复核用；trust 是否生效以上线结果为准（本次以 CI 首发成功为准）。
 - **死路一条（省得再试）**：想借 Git for Windows 的 mintty 给 npm 一个 TTY 走官方流程不行——mintty 的 `-l/--log` 记录会让子进程 stdout 变成管道（实测 `stdout=no`），TTY 条件照样不成立；直接 `Start-Process mintty` 时 PATH 里也没有 `/usr/bin`，`bash`/`npm` 的 shebang 会找不到 bash。
 - `publish-npm` 的三道守卫（都做成「失败或跳过」，绝不静默发错东西）：包名必须是 `dsh-lan-tool`；`v<package.json version>` 必须等于 tag（不一致直接红灯）；registry 上已有同版本则**跳过**（所以重跑、补跑、给已发布版本重推 tag 都是幂等的）。预发布 tag（含 `-`，如 `v1.5.0-rc.1`）走 `--tag next`，**不动 `latest`**——DSH 装插件解析的是 `latest`，别让它落到 rc 上。
-- **发布后的收尾：把作者机的 `minimumReleaseAgeExclude` 换成新版本（2026-10-14 起为约定）**：每次发完新版，把 `<DSH_HOME>/profiles/<profile>/pnpm-workspace.yaml` 里那条 `- dsh-lan-tool@<旧版本>` **替换**为 `<新版本>`（只留最新一条，删旧），否则 pnpm 的 24 小时窗口会让作者机装不上刚发布的版本（就是 §2 那个坑）。**只改豁免、不要代劳升级**：作者明确要求自己执行安装/升级；改完用 `pnpm config get minimumReleaseAgeExclude --dir <该 profile>` 在**临时副本**里确认 pnpm 真读到了（别为了让 pnpm 读到而在线上 profile 里跑命令）。注意：**分发出去的豁免改不了**（它在别人的 profile 里，不在仓库里），这条只针对作者机。
+- **发布后的收尾：把作者机的 `minimumReleaseAgeExclude` 写成不带版本号的包名（2026-11-25 修订）**：`<DSH_HOME>/profiles/<profile>/pnpm-workspace.yaml` 里保持一条 `- dsh-lan-tool`（**不要**按版本逐条"换新删旧"）。逐条替换会在下一次升级时炸掉：pnpm 在 `remove` 之前先用旧 lockfile 重跑策略，而旧 lockfile 锁着的正是刚被移出豁免名单的那个版本 ⇒ `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`、"无法移除 <旧版本>"、升级直接失败。2026-11-25 实测（pnpm 11.28.5，临时工程复现）：只豁免 `1.9.0` 时 `remove 1.8.0` 失败；豁免写裸包名时 `remove 1.8.0` 与 `add 1.9.0` 都 exit 0。裸包名一次覆盖该包的全部版本，之后发版不用再改这个文件。**只改豁免、不要代劳升级**：作者明确要求自己执行安装/升级；改完用 `pnpm config get minimumReleaseAgeExclude --dir <该 profile>` 在**临时副本**里确认 pnpm 真读到了（别为了让 pnpm 读到而在线上 profile 里跑命令）。注意：**分发出去的豁免改不了**（它在别人的 profile 里，不在仓库里），这条只针对作者机。
 - **顺便确认 `npm` 侧真的上线了**：`publish-npm` 成功之后轮询 `https://registry.npmjs.org/dsh-lan-tool` 的 `dist-tags`，`latest` 变成新版本、且新版本 `dist.attestations.provenance.predicateType` 存在，才算发完（别只看 workflow 绿灯）。GitHub 的 Actions/Releases REST API 未认证时**很容易撞 403 限流**，那时以 npm 的 `latest` 为准即可 —— `publish-npm` 是 `needs: release`，它成功就蕴含 Release 已建。
 - **排障要看 verbose**：npm 的 OIDC 失败是**被吞掉的**（`oidc()` 里 `catch` 只写 verbose 日志，然后照常发 → 表现出来的往往是 401/404 而不是"OIDC 失败"）。所以要 `npm publish --loglevel=verbose`，真正的行是 `Failed token exchange request with body message: …`。最常见就是 trusted publisher 没配或 workflow 文件名/owner/repo 对不上。token 兑换靠 `id-token: write` 提供的 `ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN`；缺权限时 npm 直接跳过 OIDC（`Skipped because incorrect permissions for id-token`）。
 - **provenance 只对公开仓库自动开**：`oidc()` 里要求 OIDC token 的 `repository_visibility === 'public'` 且包是 public 才会 `opts.provenance = true`；仓库私有时照常发布、只是没有溯源徽章。另外 OIDC 只在 CI 里生效（`ciInfo.GITHUB_ACTIONS` 等），**本机 `npm publish` 永远走普通登录+OTP 路径**，两者不冲突。
@@ -307,10 +305,10 @@ YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉
 
 ### 6.1 机制
 
-- 局域网模式下，**没有凭据的非 loopback 客户端**请求 `GET /` → **302 `/dsh-lan/`**（`lib/index.js` 的 `patchedAuthorize`）；要真正拿到 SPA，请求必须带上 **DSH 自己的会话 cookie**。
-- 那个 cookie 是 **`HttpOnly; SameSite=Strict`**，由一次**隐藏 fetch 的重定向链**种下（`/dsh-lan/mint` 302 → token URL → `/`；`lib/landing.html` 有注释说明必须跟随跳转，`redirect:"manual"` 会走不通）。
-- 因此：**只要承载页面的环境把 GUI 当作「跨站第三方内容」，这个 cookie 就会被现代 WebView / 浏览器的跟踪防护丢弃或分区**，链路永远走不完。
-- 1.3.x 的落地页"有 key 就跳"会把这个放大成**无限重定向**（口令页不断闪烁、无法输入）。**1.4.0 已修**：`lib/landing.html` 用 `sessionStorage` 的 `dsh-lan-mint-hops` 计数，超过 `MAX_HOPS=2` 就停止自动跳转、停在表单并提示"浏览器没有保存登录凭据"。所以环境问题现在最多是"每次都要输口令"，不会再变成"页面无法操作"。
+- 局域网模式下，**没有 `dsh-lan-key` cookie 的客户端**请求 `GET /` → 代理层 **302 `/dsh-lan/`**（`lib/lan-proxy.js` 的 `refuse()`，路径策略在 `makeLanAdmit()`）。落地页 `unlock` 成功后由页面自己写 `dsh-lan-key` cookie，随后 `/` 直接进 SPA。
+- 1.8.0 起**不再有第二跳**：DSH 的会话 cookie 由它自己的 token/desktop provider 负责，与局域网入口无关；`POST /dsh-lan/mint` 已删除。所以"跨站第三方上下文"影响的只是这一个 `dsh-lan-key` cookie。
+- 因此：**只要承载页面的环境把 GUI 当作「跨站第三方内容」，这个 cookie 就会被现代 WebView / 浏览器的跟踪防护丢弃或分区**，于是每次都要重新输口令。
+- 1.3.x 的落地页"有 key 就跳"会把这个放大成**无限重定向**（口令页不断闪烁、无法输入）。**1.4.0 已修、1.8.0 保留**：`lib/landing.html` 用 `sessionStorage` 的 `dsh-lan-mint-hops` 计数，超过 `MAX_HOPS=2` 就停止自动跳转、停在表单并提示"浏览器没有保存访问凭据"。所以环境问题现在最多是"每次都要输口令"，不会再变成"页面无法操作"。
 
 ### 6.2 判定口径与责任划分
 
@@ -325,51 +323,61 @@ YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉
 ### 6.3 复现 / 排查手法（只读，勿在用户实例上做写操作）
 
 - 无头 Chrome + CDP：父页面从 `http://localhost:3099`（与目标不同 host）内嵌 `http://<LAN-IP>:<端口>`，即构造出「跨站 iframe」形态；用 `Target.attachToTarget` 挂到 iframe 的 target 上执行表达式，逐秒采样其 `location.href`、是否存在 `input[type=password]`、`document.cookie`，以及 `sessionStorage["dsh-lan-mint-hops"]` 是否已到上限。
-- **不要**为了「跑通」而猜或试口令：错误口令下 `POST /dsh-lan/mint` 只会 403（足够确认链路形态）；`dsh-lan-key` 也无法用 JS 伪造成功路径（校验在服务端）。
+- **不要**为了「跑通」而猜或试口令：错误口令下 `POST /dsh-lan/unlock` 只回 `{ ok: false }`（HTTP 200，足够确认链路形态）；`dsh-lan-key` 也无法用 JS 伪造成功路径（校验在服务端）。
 - 收尾：停掉无头 Chrome、删临时 profile 与探针脚本。
 
 ---
 
 ## 7. 历史修复（防回归）
 
-### 1.8.0 — 适配 DSH 0.2.3-alpha.2（认证层重写，功能不变）
+### 1.9.3 — 端口被上一版实例占用：强制回收；回收不了就红字要求重启（不换端口）
 
-- **这不是版本号对齐**：0.2.3-alpha.2 把每条请求的认证从「`connection` 上的几个方法」改成了「来源策略 + 验证器注册表」，旧插件在这个运行时会被启动闸直接跳过（`Plugin dsh-lan-tool@1.7.4 is incompatible…`），强行放行也没用——`ensureFencePatched` 在 `typeof connection.requestRejection !== "function"` 处直接返回，**口令门整个不装**，局域网会变成无口令。所以 1.8.0 是一次必须做的移植。
-- **API 对照（旧 → 新）**：`connection.isTrusted` → `connection.isTrustedRequest`（语义相同，仍只看 Host/Origin）；`connection.requestRejection` / `admit` / `browserAuth.authorizeIndex` → **删除**；浏览器会话改为 `connection.authentication.register({ authenticate })` 的验证器（返回 Peer 即通过，`admit()`、`/` 索引页、WS upgrade 全走它）；`connection.authenticatedUrl` → 不存在（launch token 归 `dsh-host-authentication-token`）。
-- **新装法（`patchFenceModern`）**：①补 `isTrustedRequest`（本机对端 + 门开着 → 可信，否则原样委派）；②注册口令验证器（门开着 + 口令头/`dsh-lan-key` cookie → `connection.browserPeer`）；③在 `webserver/request` 上（`prepend`）拦 `GET /`：非本机、没有本插件 cookie → 302 `/dsh-lan/`；带 `?token=` 时让官方流程跑，只把 401 改写成落地页。旧路径按特征检测保留，rc.x 仍可用。
-- **索引页不是 `frontend-static` 了**：alpha.2 的 `@deepseek-ai/dsh-client-remote-connection` 注册了 exact `/` 路由（`auth: "anonymous"`），在 handler 里重新 `authentication.authenticate()`：有 Peer 才发 SPA，否则发「Connect to this Host」登录页（401）。这就是为什么验证器必须真的返回 Peer —— 只靠 `isTrustedRequest` 放行会停在登录页。
-- **两个实机坑（都已修，别再踩）**：
-  - `ctx.get("connection")` 在 alpha.2 **每次返回新的 wrapper**，`entry.connection === connection` 永远为 false ⇒ 不能拿对象身份做幂等/安装判定。改用写在服务上的 `connection.__dshLanFenceId` 记号；否则每个 `/dsh-lan/status` 轮询都会重新注册一遍验证器（实测一次启动里堆到 18 个）。`enforcement` 也靠这个记号，否则永远显示 `degraded`。
-  - 交给验证器的 headers 可能是 WHATWG `Headers`（`/` 路由来自 `serveResource` 的 `Request`），`headers.cookie` 是 `undefined`。`headerOf()` 统一处理普通对象与 `Headers`；不改的话就像什么都没带，索引页恒 401。
-- **`/dsh-lan/mint`**：alpha.2 只回 302 `/`（落地页此前已经写好 `dsh-lan-key` cookie，验证器直接认它）；旧运行时仍走 `authenticatedUrl` 的 token 兑换。代理的 `makeLanAdmit()` 也随之增加「把请求交给 `connection.authentication.authenticate()` 问一句」的会话识别。
-- **路由必须 `auth: "anonymous"`**：alpha.2 命名路由默认 `required`，否则 `/dsh-lan/` 落地页本身都会被 401（路由内部的门禁不变）。
-- **改动清单**：`package.json`（`version` 1.8.0、`engines.dsh`/`dsh.compatibility.*` = `0.2.3-alpha.2`）、两处 `PLUGIN_VERSION`、`lib/index.js`（新 fence + `headerOf` + `makeLanAdmit` + mint）、`test/loopback-gate.test.mjs`（`SUPPORTED_DSH` + 新增 P 段 10 条断言 + modern harness）、README 两处版本声明、本文件。
-- **验证（真 Host，隔离 DSH_HOME）**：`DSH_HOME=<临时目录> dsh web --host 127.0.0.1 --port 3099`（profile 用 `cp -al` 复制、插件仍指仓库）→ 日志 `LAN password fence installed` 且只出现一次；`/dsh-lan/diag` 报 `fence: "modern"`、`enforcement: "full"`；局域网地址上 `/` 无 cookie → 302 落地页、有 `dsh-lan-key` cookie → **200 + SPA**；`/lanapi/*` 无 → 403 / 有 → 到达网关；`/dsh-lan/fs/list` 有 → 200；主机 `GET /?token=` → 303（桌面壳握手不变）；局域网设备仍只能改 `mobileUi`（`{"enabled":false}` → 403）。`npm test` 297/310：新增 P 段全过，13 条失败仍是改动前就存在的 Linux 防火墙桩（A0/K/K2）。
+- **用户要求**：不要自作主张换端口。能抢回来就抢，抢不回来就明确要求重启。
+- **做法**：新增并导出 `reclaimAbandonedListeners({ owns, port, addresses })`。它遍历**本进程**的 `process._getActiveHandles()`，只关闭"监听在我们的某个 LAN 地址 + 我们的端口 + 不是当前 proxy 的"的服务器 —— 旧实例的 `http.Server` 虽然不在我们手里，但它的 socket 属于同一进程，所以关得掉。关闭后等 250ms 再 `refresh()` 一次。
+- **删掉 1.9.2 的端口降级**（`forcedLanPort` / `lanPortFallback` / 客户端提示）。抢不回来时：开关退回关闭 + 红色 `applyError = { code: "port-busy", port }`，文案"端口仍被占用且无法自动释放：请完全退出应用后重新打开"。
+- **边界**：`_getActiveHandles()` 只看得到本进程；**另一个进程**的监听器（崩溃残留的 Host、占同一端口的其他程序）无法回收，那才是需要重启的情形。
+- **验证**：`npm test` **298/298**（新增 R 段 3 项：陌生监听被强制关闭、自己的监听不动、其他地址上的监听不动）；真 Host e2e **45/45**。
+### 1.9.2 — 开关不再卡在"正在生效…"（实例交接 + 端口被占时降级）
 
-### 1.7.4 — 对齐 DSH 0.2.2-rc.5（只改版本闸，功能不变）
+- **现象（用户实机）**：1.9.1 里打开开关后，卡片长时间停在"正在生效：正在开／关局域网反向代理，稍后自动刷新…"，看不到下一步。
+- **实测根因**：`/dsh-lan/status` 报 `desired=true, enabled=false, applying=true`，而 19387 端口**仍在监听、返回 503** —— 那是**上一版实例的代理**：旧实例从未被销毁（与 1.9.1 的 duplicate route 同源），它的 `target()` 指向已死的 context，只能回 503；新实例绑不上端口（EADDRINUSE 被静默），于是 `applying` 永远为真。
+- **修法**：
+  1. **实例交接**：每个实例把 `retire` 钩子发布到 `globalThis[Symbol.for("dsh-lan-tool.instance")]`，新实例在 `apply()` 一开始就调用它 ⇒ 旧实例的 `proxy.stop()` 同步释放端口。
+  2. **端口被占时降级**：代理新增 `lastFailure()`；开启流程若在首选端口上绑不到监听，改用 DSH 自己的端口重试一次，成功则照常开门并在卡片用中性灰字说明"本次已改用端口 N"；仍失败则开关退回关闭并显示 `applyError`（红字），**不再无限 pending**。
+  3. `buildStatus` 新增 `applyError` 与 `lanPortFallback`；改端口或关闭时清空。
+- **效果**：升级后点一次开关即落到终态（成功或带原因的关闭），不需要重启；残留的旧监听器会在下次重启时消失。
+- **验证**：`npm test` **298/298**（新增 O2 段 3 项：端口被占时 `refresh()` 为空且 `lastFailure()` 报 EADDRINUSE、释放后重试成功；Q 段补"实例槽已发布"）；真 Host e2e **45/45**。
+### 1.9.1 — 升级/重新启用不再撞 "duplicate route"（不需要重启即可自愈）
 
-- **版本对齐（rc.4 → rc.5）**：`.pnpm` 里 rc.4 与 rc.5 两套包并存，对 `dsh-host-webserver`、`dsh-client-connection`、`dsh-host-frontend-static`、`dsh-host-directory-picker-auto`、`dsh-client-ui-workspace`、`dsh-client-ui-renderer`、`dsh-client-ui-settings`、`dsh-app-boot` 逐文件 `diff -rq` 核对 —— **lib 全部逐字节相同**；唯一差异仍是 `dsh-client-modules/lib/index.js` 里的 build commit 常量（`70005a5` → `3f85d88`），该常量只进 `/plugins/events` 的图帧、不参与任何判定。⇒ rc.5 适配**只改版本元数据**，运行时行为零改动。
-- **改动清单**：`package.json` 的 `version`（1.7.3 → 1.7.4）、`engines.dsh` 与 `dsh.compatibility.*`（rc.4 → rc.5，仍为精确值）；`lib/index.js` 与 `lib/client.js` 的 `PLUGIN_VERSION`；`README.md` / `README.en.md` 的版本徽章与版本要求段落。
-- **验证**：`PLUGIN_VERSION` 两处 = `package.json.version` 由 `npm test` 静态断言锁定；本次无行为改动，未重跑 §4.4 端到端。
+- **现象（2026-11-25 用户实机）**：从 1.8.0 升到 1.9.0 后在 Plugins 页点"启用"，直接失败：`webserver: duplicate exact route "/dsh-lan/status"`；此后每次点启用都同样失败，只能重启应用。
+- **根因**：`webServer.register()` 是**同步**的，而 fiber 的 dispose 是**异步**的 ⇒ 新实例的 `apply()` 会在旧实例仍占着这些路径时运行。跨版本更彻底：1.8.0 的路由属于**另一个模块实例**，它的 disposer 根本不在新模块的变量里，无从调用。
+- **修法**：`registerRoute()` 捕获注册异常，**仅当**错误是 `duplicate (exact|prefix|upgrade) route` 且 `webServer.exact` / `.prefixes` 是可达的 Map 时，删掉那条陈旧条目并重试一次；其他错误照旧抛出（不吞）。同时 `apply()` 开头 `releaseStaleRoutes()` 先把**本模块**上一轮注册的路由还回去，覆盖"同版本重载"的竞态。
+- **效果**：装完新版直接点"启用"就能成功（无需重启），并且能**自愈已经卡在失败状态的实例**。
+- **验证**：`npm test` **298/298**（新增 Q 段 6 项：无 dispose 的二次 apply 不抛、路由表不翻倍、跨版本陈旧路由被认领且服务的是新代码、无关注册错误仍然抛出）；真 Host e2e **45/45**。
+- **注意**：`forgetRoute()` 依赖 `WebServer` 的 `exact`/`prefixes` 是普通属性（0.2.3 实测是）。若将来变成真私有字段，`instanceof Map` 检查会让它安全地退回"抛错"，不会误删别人的路由。
+### 1.9.0 — 版本闸改成 0.2.3 整条线；升级后强制关闸，开启时做兼容性自检
 
-### 1.7.3 — 对齐 DSH 0.2.2-rc.4 + 移动端 UI 适配改成独立开关
+- **为什么放宽**：0.2.3 天天出 alpha，精确钉死意味着每个 nightly 都要发一次插件。`engines.dsh` 改成 `>=0.2.3-alpha.1 <0.2.4-0`（上界必须写 `<0.2.4-0`：写 `<0.2.4` 会把 0.2.4 的 prerelease 也吃进来；`^0.2.3` 则一个 alpha 都不匹配 —— 三条都用 asar 里的 semver 实测过）。`dshReleases` 只记录**逐文件核对过**的构建（当前 `0.2.3-alpha.2`），它仍是纯元数据。
+- **为什么范围还不够**：范围只回答"能不能装"，回答不了"内部接口还对不对"。所以补了两层：
+  1. **升级即关闸**：`dsh-lan.json` 记 `pluginVersion` 与 `dshVersion`（取自 `profileContext.installAnchor` 的 `version`，这是唯一可靠的"当前跑的是哪个 DSH"来源——插件解析不到 `@deepseek-ai/dsh`）。任一变化 ⇒ `lanEnabled` 强制 false，并在状态里留一条一次性的 `autoDisabled`；用户任何一次拨动开关都会清掉它。**同一版本的重启不关闸**（否则每次启动都要重开）。
+  2. **开启即自检**：`configure({enabled:true})` 先跑 `probeContract()`（`isTrustedRequest` + `authentication.authenticate` + `webServer.register` 都在，且 `ensureFencePatched` 能装上），任一缺失 ⇒ 开关保持关闭、`incompatible` 写上缺哪一块；通过后代理才开监听，随即 `probeLive()` 用本机的局域网地址实测两个方向（`/dsh-lan/` 必须 200，未认证的 `/` 必须 302），失败则**立刻关掉监听**并回写原因。
+- **UI 约定（用户要求）**：自检**通过时不显示任何红字**；只有失败才在卡片上出现一行红色说明。`autoDisabled` 用中性灰字提示一次。
+- **顺带**：`profileOf` 现在带出 `installAnchor`；`buildStatus` 新增 `autoDisabled` 与 `incompatible`。
+- **验证**：`npm test` **298/298**（新增 P 段 12 项：升级关闸 / 同版本不关 / DSH 升级关闸 / 缺接口拒绝开启 / 健康构建无警告）；真 Host e2e **45/45**（新增"升级后门是关的""开启通过自检后 `enforcement: full`、`incompatible: null`"）。
+### 1.8.0 — 适配 DSH 0.2.3-alpha.2 的认证重构（门禁换挂接点，落地页去掉 mint）
 
-- **版本对齐（rc.3 → rc.4）**：在 `.pnpm` 里 rc.3 与 rc.4 两套包并存，逐文件 `diff -rq` 核对 —— `dsh-host-webserver`、`dsh-client-connection`、`dsh-host-frontend-static`、`dsh-host-directory-picker-auto`、`dsh-client-ui-workspace`、`dsh-client-ui-renderer`、`dsh-app-boot`、`dsh-client-ui-settings` **lib 全部逐字节相同**；唯一差异是 `dsh-client-modules/lib/index.js` 里的 build commit 常量（`6b729fe` → `70005a5`），该常量只进 `/plugins/events` 的图帧、不参与任何判定。⇒ rc.4 适配**只改版本元数据**，运行时行为零改动。
-- **新功能：设置 → 通用 →「局域网访问（dsh-lan-tool）」里的「移动端 UI 适配」开关**（需求明确限定为"只改本插件自己的 UI"）：
-  - 服务端：`MOBILE_UI_STATE_KEY = "mobileUiEnabled"` 存进 `dsh-lan.json`；缺省**开**（老安装升级后行为不变），只有显式 `false` 才关；`/dsh-lan/status` 把它作为**非 host-only** 字段 `mobileUi` 下发（局域网手机也要按主机的选择渲染）；`POST /dsh-lan/configure` 只接受真正的 boolean，其它类型 400。
-  - 客户端：`applyMobileUi()` 给 `document.body` 加/去 `dsh-lan-mobile-ui`；`fetchStatus()` 每次成功都应用一遍（多标签页/局域网设备无需刷新即跟随）。
-  - 样式：新增 `MOBILE_UI_CSS`（`data-plugin-css="dsh-lan-tool/mobile-ui.css"`），**每条规则都以 `body.dsh-lan-mobile-ui ` 开头**，且只命中本插件自己的 `.dshLanP_*` 与 `#dshLanGate`：目录选择器贴边距 12px、卡片用 `calc(100dvh - 24px)`、条目 `min-height:44px`、输入框 16px（iOS 聚焦不缩放）；口令门同样放大。开关关闭 ⇒ 类消失 ⇒ 目录选择器与口令门同时回到桌面尺寸（这正是需求里的"关闭后同时关闭移动端 UI 适配和新建工作区目录 UI 的 UI 适配显示"）。
-  - 基础 `PICKER_CSS` 的卡片高度从 `min(560px,100dvh - 40px)` 改为 `calc(100vh - 40px)` —— `dvh` 只留在移动块里，桌面端在开关关闭时完全不受影响。
-  - 口令门"触屏不自动聚焦"也接进这个开关：关闭后恢复官方聚焦行为。
-  - **开关同时是「是否接管目录选择器」的总闸**（用户 2026-11-20 的明确要求："关闭的时候，UI 选择器也全部关闭，不接管原生的 UI 选择器"）：`applyMobileUi()` 末尾调 `pickerResync()`（由 picker 那个 `ctx.effect` 赋值为它的 `seatIfNeeded`，effect 销毁时置回 `null`）；`seatIfNeeded` 开头 `if (!mobileUiEnabled) { …dispose 两个座… return; }`。⇒ 关闭后本插件**退出**两个 `directoryFlow` 洞，"新建工作区"回到 DSH 官方对话框（主机上是原生 picker），PC 与手机一致；重新打开立即重新占座。
-    - **必须是"退座"而不是"渲染 null"**：`single` 洞按 priority 升序取第一个未退位者**只渲染它**；我们的 entry 若只是返回 `null`，格子仍被自己占着，官方 entry 不会顶上来，用户看到的是"什么都不弹"。
-    - 两个副作用必须写进文案：关闭后局域网设备上官方选择器**可能打不开目录**（0.2.1 起 Host 只绑回环，官方 `directoryPicker/list` 在远端不存在，见 §3.2）；开关关着时用"新建工作区"的局域网用户要自己接受这个代价。卡片 zh/en 描述已写明。
-    - 这里**只动插件自己的座位**，不碰官方 entry、不改任何别的插件的 UI——这是该项目一贯的边界。
-  - **开机必须主动取一次状态（1.7.3 修）**：`apply()` 里 `applyMobileUi(true)`（默认开，避免手机闪一帧桌面尺寸）之后必须紧跟 `void fetchStatus()`。原先只有设置卡片的 `useEffect` 在轮询，任何没打开过设置页的标签页都会一直停在默认值上 —— 表现就是"关掉开关没用，移动端适配还在生效"。`npm test` 的 H 段用位置断言锁住这两步的顺序与距离。
-  - **局域网设备也能看到并切换它**（需求："不需要局限于 127.0.0.1"）：`/dsh-lan/configure` 不再整体 host-only，改为"非 host 的请求体只允许恰好一个 `mobileUi` 键"——夹带 `enabled` / `lanPort` / `password` 一律 403。注意这一条是**有意**允许未解锁的局域网设备修改的：口令页的排版本身受这个开关影响，手机必须先能把它调好才能舒服地输口令；它只影响本插件自己的界面尺寸，不改变任何暴露面。`hostOnly.note` 文案已同步（"也能切换「移动端 UI 适配」"）。
-- **开关视觉对齐官方**：设置卡片里的开关不再用插件自绘的 44×24 胶囊，改为逐字复刻官方 `@deepseek-ai/dsh-client-ui-primitives` 的 `Switch`（`dsh-web-frontend/dist/assets/index-*.css` 的 `._switch_` / `._thumb_`）：`width:36px;height:20px;padding:2px;border:0;border-radius:999px`，关= `--dsw-alias-border-l3`、开= `--dsw-alias-brand-primary`，滑块 16px、`--dsw-alias-switch-thumb`，开态 `translate(16px)` + `--dsw-alias-label-primary-foreground`，`transition:transform .12s ease`，`:disabled{opacity:.5}`，`:focus-visible` 用官方 focus-ring token。行版式同样对齐官方 `DeveloperToolsRow`：`gap:24px;padding:16px 0;border-bottom:.5px solid var(--dsw-alias-border-l2)`，标题 14/20，描述 12/18 + `margin-top:4px` + `--dsw-alias-label-secondary`。滑块从 `::after` 改为子节点 `<span class=dshLan_thumb>`，与官方 DOM 形状一致（官方 Switch 也是 `button[role=switch]` + 一个 thumb span）。改动只在 `lib/client.js`，`client-hmr` 会热更新，无需重启。
-- **验证**：`npm test` 新增 8 条静态断言（状态键、status 字段、boolean 校验、客户端应用、卡片开关、**每条规则都必须带 body 类前缀**、桌面 `vh` 与移动 `dvh` 分离、聚焦跟随开关）。本机（Linux）跑出 **274/287**：新增 8 条全过，13 条失败全部是**改动前就存在**的（A0/K/K2 防火墙段——测试按 Windows 的 `netsh`/PowerShell 语义打桩，Linux 上会命中真实 firewalld），基线同样是 13 条失败。
-- **发布注意**：这是 fork 版本；作者机/上游仍是 1.7.2 基线，合并前需重跑 Windows 侧完整 `npm test`（应 287/287）与 `test/lan-proxy-e2e.mjs`。
+- **背景**：用户更新到桌面版 0.2.3-alpha.2（rc.3 → rc.4 → rc.5 → alpha.1 → alpha.2，2361 commits）。alpha.1 的"Web 连接模式远程登录 + 标准化连接鉴权 API 供插件注册"就是这次重构：Connection 把认证做成 Provider 注册表，**移除** `requestRejection` / `browserAuth` / `authorizeIndex` / `authenticatedUrl` / `isTrusted` / `admitConnection`，WebServer 每条路由新增 `auth: 'anonymous' | 'required' | 'deny'`（缺省 `required`），授权统一走 `webserver/authorize`。⇒ **1.7.2 的口令门在 0.2.3 上连一个补丁都装不上**（`ensureFencePatched` 第一步就返回 false），即使强行 `allow-version` 也会出现"设置卡绿灯、局域网全 403"的假象。
+- **新门禁（只包两个公开实例方法）**：`connection.isTrustedRequest(request)` —— 门开着且 `viaProxy(request)` 为真 ⇒ `true`；`connection.authentication.authenticate(request)` —— 门开着、有戳、口令对 ⇒ `{ peer: connection.browserPeer }`。`admit()` 与 `webserver/authorize` 的监听器都读实例方法，所以两个补丁覆盖全部入口，**不再 patch `admit`**。直连部署（`dsh web --host <ip>`，无代理无戳）额外允许 `origIsTrusted(request) === true` 的情况。
+- **判据从"对端地址"改成"代理戳"**：`webserver/authorize` 给的 facts 对象 `socket` 只有 `{ destroyed }`，没有 `remoteAddress`。`viaProxy()` 同时认 node headers 与 WHATWG `Headers`；`lan-proxy.js` 新增 `stampProxyHeaders()`（测试用）与 `rewrite` 钩子。
+- **路由声明 `auth: "anonymous"`**：状态/配置/解锁/落地页/诊断/两个 fs 路由 + `/dsh-lan/fs` 前缀（共 8 条）。`anonymous` 仍会先过围栏，所以真正起作用的是 `isTrustedRequest` 补丁 + handler 内检查。`/lanapi` 保持缺省（required），`routeHandler` 现在把 `peer` 透传给 handler，`lanFileAccess(ctx, req, peer)` 用它替代已删除的 `browserAuth.isAuthenticated`。
+- **mint 删除**：`/dsh-lan/mint`、`connection.authenticatedUrl` 的用法全部移除；`landing.html` 在 `unlock` 成功后直接跳 `/`，并把"主机直接进"的判断从 `data.local` 改成 `data.hostOnly`（局域网设备经代理也有 loopback 对端，`local` 恒真 ⇒ 旧判断会让它在 `/` 与落地页间来回跳，这是 1.7.x 的隐藏 bug）。
+- **`?token=` 剥除**：`stripTokenFromRequest()` 挂在代理的 `rewrite` 上。DSH 的 token provider 在路由之前拦截 `GET /?token=`，旧书签不剥就是一行 401 纯文本。
+- **无凭据的 Web App 资源**：`manifest.webmanifest` 与主屏图标（`icon-*.png`）必须放行（`PUBLIC_WEB_ASSET`），因为浏览器抓 `<link rel="manifest">` 时**按规范省略凭据**；代理挡了它，页面照常渲染，但 PWA 安装会静默失效。这一条是 e2e 的**浏览器阶段**抓出来的（`403 /manifest.webmanifest`，本地 200、局域网 403 的唯一差异），离线测试永远看不到。
+- **桌面壳握手已变**：0.2.3 改成 IPC 传 secret + `dsh-desktop-session` cookie + `DesktopAuthentication` provider，`authenticateWebHost()` 的 303/Set-Cookie 契约消失；1.4.5 的历史包袱与 `patchedAuthorize` 一起作废。
+- **客户端半边几乎不变**：`__ModuleLoader__.load`、`/plugins/<包名>/client.js`、slot 注册（`priority`/`order`/`registrant`）、`uiWorkspace`/`workspaces`、`connection` handle、`__DSH_TRANSPORT__.ownsHost`、`settings.general.item`、`sidebar.footer.action`、两个 `directoryFlow` 洞都在；`apply(ctx)` 不读第二参，`SyncedConfig` 变化无影响。**唯一要注意**：`/plugins/events` 已删除（调试改用 `pluginEvents/follow`，非 owner Peer 需授权），`initialBundleSnapshot` 改名（现为 `artifactBaseline(id)` + `rebuilt(id)`）。
+- **本次改动**：`lib/index.js`（门禁重写、路由 auth、mint 删除、token 剥除、`readHeader` 兼容 Headers、`inject` 加 `connection.authentication`）、`lib/lan-proxy.js`（`rewrite` 钩子、`stampProxyHeaders`）、`lib/landing.html`（去 mint、`hostOnly`）、`lib/client.js`（版本号）、`package.json`（1.8.0 / `engines.dsh=0.2.3-alpha.2` / Node `>=24.22.3`）、README ×2、测试（harness 与 A/B/C/F/N/N2/K4 段重写，新增路由 auth 与 token 剥除断言）、本文件。
+- **验证**：`npm test` **298/298**；真 Host e2e（§4.4）**45/45**（隔离 `DSH_HOME` + 仓库 junction，真 0.2.3-alpha.2 Host、真代理、真 WebSocket），覆盖"只带口令 cookie 的局域网客户端能拿到 SPA/RPC/事件流""旧 `?token=` 被剥掉""换端口后 `enforcement` 仍为 full"。
+- **顺手修掉的一个 shutdown 假警报**：钉住/清除端口会排一个 `refresh().then(syncEnforcement)`，它可能在组合被销毁后落地，于是每次退出都打一行 `LAN fence patch failed, enforcement degraded`（e2e 日志里就是这样发现的）。`syncEnforcement` 现在先确认 `connection` 服务还在，不在就静默返回——真正的降级仍由 `/dsh-lan/status` 的 `enforcement` 字段报告。
 
 ### 1.7.2 — 对齐 DSH 0.2.2-rc.3（只改版本闸，功能不变）
 
@@ -386,6 +394,7 @@ YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉
 - **本次只改**：`package.json` 的 `version=1.7.2`、`engines.dsh=0.2.2-rc.3`、`dsh.compatibility.dsh=0.2.2-rc.3`、`dshReleases` 只留 `0.2.2-rc.3`；两处 `PLUGIN_VERSION`；README 的版本声明/安装示例；测试 `SUPPORTED_DSH`；本文件的基线。**没有改**门禁、代理、防火墙、路由、选择器、`dsh-lan.json` 格式或任何运行时行为。
 - **验证**：`npm test` **279/279**；真 Host e2e **37/37**（rc.3；见 §4.4）。
 - **实机注意**：升级 DSH 后 profile 的 `dsh.profile.bundles` 可能仍没有 `dsh-lan-tool`（本机 2026-11-16 实测确实没有）；装好 1.7.2 后要在 Plugins 页重新启用，再完全退出重启。
+- **安装注意（2026-11-16）**：本机首次装 1.7.2 时 pnpm 报 `EPERM … rename package.json.<随机数> -> package.json`，插件包本身完好；根因是火绒安全软件的实时防护锁住原子替换目标，处理办法见 §2.1 对应条目。
 
 ### 1.7.1 — 局域网端的过期 token URL 不再死在 401
 
@@ -634,4 +643,3 @@ YAML 用 asar 里自带的 `yaml`（`dsh/node_modules/yaml`）解析，别用肉
 - 根因：`pickerInjected` 从 `ctx.workspaces` 取目录能力 → `TypeError: ctx.workspaces.listDirectory is not a function` → slot entry 被错误边界判退位 → 看护每秒重新注册 → 每秒重挂载。
 - 修复：改为注入 `uiWorkspace`（保留 `workspaces` 旧版回退）；`exports.inject` 与 `dsh.client.inject` 双补声明；`callListDirectory()` 兜底；看护加崩溃退避（5s 内掉座 → 1s/2s/4s… 上限 60s，`connection/reset` 重置）。
 - 实测：修复前 6 秒内挂载 6 次、控制台反复报错；修复后挂载 1 次、61 条目 + 3 盘符、可下钻、Esc 后可重开、控制台 0 错误。
-
