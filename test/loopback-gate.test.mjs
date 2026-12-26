@@ -21,10 +21,10 @@ import { stampProxyHeaders } from '../lib/lan-proxy.js';
 const HOME = mkdtempSync(join(tmpdir(), 'dsh-lan-test-'));
 process.env.DSH_HOME = HOME;
 const PATCH = join(HOME, 'profiles', 'desktop', 'cordis.patch.yml');
-/** The one DSH release this plugin version pins; bump together with package.json. */
-const SUPPORTED_DSH = '0.2.3-alpha.2';
-/** v1.9.0: the gate admits the whole 0.2.3 line; the build above is the verified one. */
-const DSH_RANGE = '>=0.2.3-alpha.1 <0.2.4-0';
+/** The DSH release this plugin version was verified against; bump together with package.json. */
+const SUPPORTED_DSH = '0.4.0-alpha.1';
+/** The gate admits the 0.2.3/0.3 lines plus the verified 0.4 line; the build above is the verified one. */
+const DSH_RANGE = '>=0.2.3-alpha.1 <0.4.0-0 || ^0.4.0-alpha.1';
 
 // The firewall must never be touched for real: stub node:child_process. The
 // stub is scriptable, so the firewall verdicts below can be driven through the

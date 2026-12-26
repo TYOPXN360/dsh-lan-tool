@@ -1,6 +1,6 @@
 {
   "name": "dsh-lan-tool",
-  "version": "1.9.3",
+  "version": "1.9.4",
   "description": "LAN access for the DeepSeek Harness Web GUI: a password-gated LAN channel whose on/off switch lives in Settings (no install scripts, no password prompt at install time). Serves the LAN from the plugin's own reverse proxy, so DSH's listener stays on loopback.",
   "type": "module",
   "main": "lib/index.js",
@@ -25,9 +25,11 @@
     },
     "compatibility": {
       "dshReleases": {
-        "0.2.3-alpha.2": "compatible"
+        "0.2.3-alpha.2": "compatible",
+        "0.3.0-alpha.1": "compatible",
+        "0.4.0-alpha.1": "compatible"
       },
-      "dsh": ">=0.2.3-alpha.1 <0.2.4-0"
+      "dsh": ">=0.2.3-alpha.1 <0.4.0-0 || ^0.4.0-alpha.1"
     },
     "client": {
       "inject": [
@@ -45,7 +47,7 @@
     "@deepseek-ai/dsh-client-connection": "*"
   },
   "engines": {
-    "dsh": ">=0.2.3-alpha.1 <0.2.4-0",
+    "dsh": ">=0.2.3-alpha.1 <0.4.0-0 || ^0.4.0-alpha.1",
     "node": ">=24.22.3"
   },
   "keywords": [
