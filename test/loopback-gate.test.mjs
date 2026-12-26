@@ -76,14 +76,31 @@ const OFFICIAL_ADMIT = { official: 'admit' };
 function makeHarness({ bindHost = '0.0.0.0', port = 19387, trustedAnswer = OFFICIAL_TRUSTED } = {}) {
   const routes = new Map();
   const calls = { trusted: 0, authenticate: 0, fetchPeers: [] };
+  const requestHandlers = [];
   const browserPeer = { id: 'browser-peer', principal: { kind: 'owner' } };
   // 0.2.3-alpha.1: one admission path —
   //   route auth → webserver/authorize → connection.isTrustedRequest (fence)
   //     → connection.authentication.authenticate (credentials → Peer)
   // The fence patches exactly those two public instance methods.
+  const providers = [];
   const authentication = {
-    authenticate() {
+    register(provider) {
+      providers.push(provider);
+      return () => {
+        const index = providers.indexOf(provider);
+        if (index !== -1) providers.splice(index, 1);
+      };
+    },
+    authenticate(request) {
       calls.authenticate += 1;
+      for (const provider of [...providers]) {
+        try {
+          const peer = provider.authenticate(request);
+          if (peer !== undefined) return { peer };
+        } catch {
+          // A throwing provider must be skipped; Connection does the same.
+        }
+      }
       return OFFICIAL_ADMIT;
     },
   };
@@ -141,12 +158,19 @@ function makeHarness({ bindHost = '0.0.0.0', port = 19387, trustedAnswer = OFFIC
       }
       return undefined;
     },
-    on() {
+    on(event, handler) {
+      if (event === "webserver/request" && typeof handler === "function") {
+        requestHandlers.push(handler);
+        return () => {
+          const index = requestHandlers.indexOf(handler);
+          if (index !== -1) requestHandlers.splice(index, 1);
+        };
+      }
       return () => {};
     },
   };
   const dispose = plugin.apply(ctx, {});
-  return { ctx, connection, browserPeer, webServer, routes, calls, dispose };
+  return { ctx, connection, browserPeer, webServer, routes, calls, requestHandlers, providers, dispose };
 }
 
 function makeReq({ peer, host, method = 'GET', url = '/', headers = {}, body = null, proxied = false }) {
@@ -399,10 +423,12 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   check('F a wrong password authenticates nobody', wrongKey === OFFICIAL_ADMIT, JSON.stringify(wrongKey));
   const byCookie = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { cookie: 'dsh-lan-key=hunter2' } }));
   check('F the password cookie authenticates the LAN client', byCookie !== OFFICIAL_ADMIT && byCookie.peer === h.browserPeer, JSON.stringify(byCookie));
-  // A password that never traversed the proxy buys nothing: the door trusts its
-  // own per-process stamp, not a header any browser could set.
+  // Source admission happens before credential verification in DSH's admission
+  // path, so a password alone grants no access to an unstamped LAN Host.
   const direct = h.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'hunter2' } }));
-  check('F an unstamped request cannot use the password', direct === OFFICIAL_ADMIT, JSON.stringify(direct));
+  const unstampedFence = h.connection.isTrustedRequest(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'hunter2' } }));
+  check('F an unstamped request still fails the official trust fence', unstampedFence === OFFICIAL_TRUSTED, JSON.stringify(unstampedFence));
+  check('F the password provider itself does not perform source checks', direct !== OFFICIAL_ADMIT && direct.peer === h.browserPeer, JSON.stringify(direct));
   check('F the host machine needs no password at all', h.connection.isTrustedRequest(makeReq({ peer: '127.0.0.1', host: 'evil.example.com' })) === OFFICIAL_TRUSTED);
 
   // A deliberate direct bind (`dsh web --host <lan-ip>`, no proxy): DSH's own
@@ -415,8 +441,8 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   await setPassword(bound, 'hunter2');
   const hostBound = bound.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', headers: { 'x-dsh-lan-key': 'hunter2' } }));
   check('F a direct-bind deployment can use the password too', hostBound !== OFFICIAL_ADMIT && hostBound.peer === bound.browserPeer, JSON.stringify(hostBound));
-  const forgedHost = bound.connection.authentication.authenticate(makeReq({ peer: REMOTE, host: 'evil.example.com', headers: { 'x-dsh-lan-key': 'hunter2' } }));
-  check('F a forged Host cannot use the password even on a direct bind', forgedHost === OFFICIAL_ADMIT, JSON.stringify(forgedHost));
+  const forgedFence = bound.connection.isTrustedRequest(makeReq({ peer: REMOTE, host: 'evil.example.com', headers: { 'x-dsh-lan-key': 'hunter2' } }));
+  check('F the direct-bind fence rejects a forged Host before authentication', forgedFence === false, JSON.stringify(forgedFence));
   bound.dispose();
 }
 
@@ -499,19 +525,21 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   check('H the applying line is rendered with the progress class', client.includes('className: c.pending, children: t("status.applying")'));
   check('H the progress class uses the official success token', /\.dshLan_pending\{color:var\(--dsw-alias-state-success-primary/.test(client));
   check('H the progress class is not the error class', !/\.dshLan_pending\{[^}]*state-error/.test(client));
-  // 1.5.0 — the LAN door is the plugin's own proxy, gated by makeLanAdmit().
-  // Locked here because the opt-in test/lan-proxy-e2e.mjs is what FOUND the
-  // missing token carve-out (its last hop was refused on the LAN), and `npm
-  // test` must catch that regression too.
-  check('H the proxy is the only LAN door and takes the injected gate', server.includes('createLanProxy({') && server.includes('admit: makeLanAdmit(ctx)'));
-  // 1.8.0 — the LAN door no longer forwards a launch token: DSH 0.2.3 intercepts
-  // `GET /?token=` before routing, and this plugin's password is the credential.
+  // The proxy is now a transparent carrier. DSH's official login exchanges
+  // (Token, QR and device pairing) must reach the Host untouched, and the
+  // password is handled by an official AuthenticationProvider.
   check(
-    'H the LAN door strips a stale token instead of forwarding it',
-    server.includes('function stripTokenFromRequest(req)') && server.includes('rewrite: stripTokenFromRequest'),
-    'the rewrite hook is what keeps a stale bookmark from dead-ending on DSH 401 text'
+    'H the proxy is a transparent carrier for the official auth stack',
+    server.includes('createLanProxy({') && server.includes('admit: () => true') && !server.includes('rewrite: stripTokenFromRequest'),
   );
-  check('H the LAN gate keeps the landing flow reachable', server.includes('if (url.pathname.startsWith("/dsh-lan/")) return true;'));
+  check(
+    'H the login-page interceptor preserves official token and QR exchanges',
+    server.includes('!url.searchParams.has("token") && !url.searchParams.has("login")'),
+  );
+  check(
+    'H an unauthenticated LAN page gets the combined login document',
+    server.includes('function loginHtml()') && server.includes('ctx.on("webserver/request"'),
+  );
   // The proxy stamp is the one signal that survives both header shapes, which is
   // what makes it usable from `webserver/authorize` (a WHATWG headers object).
   check(
@@ -520,18 +548,24 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
     'WHATWG Headers handling missing'
   );
   check('H nothing writes a webserver override any more', !server.includes('`    host: ') && !server.includes('"- id: webserver"') && !server.includes('host: \'${ALL_INTERFACES}\''));
-  // 0.2.3-alpha.1 — the whole admission path collapsed onto two public methods:
-  // `isTrustedRequest` (Host/Origin fence) and `authentication.authenticate`
-  // (credentials → Peer). `requestRejection` / `browserAuth` / `authorizeIndex`
-  // no longer exist, and the fence must not try to call them.
+  // 0.4 — the password is an official AuthenticationProvider, so the fence only
+  // patches `isTrustedRequest`; the credential step stays the official registry.
   check('H the fence patches the trust funnel', server.includes('connection.isTrustedRequest = patchedIsTrusted') && server.includes('const patchedIsTrusted'));
   check('H the trust allowance needs a proxied request and an open door', server.includes('if (lanDoorOpen(ctx) && viaProxy(request)) return true;'));
-  check('H the credential step hands over DSH\'s own browser Peer', server.includes('authentication.authenticate = patchedAuthenticate') && server.includes('return { peer: connection.browserPeer };'));
   check(
-    'H the credential step needs the door and the password, then a trusted transport',
-    server.includes('if (lanDoorOpen(ctx) && hasLanCredential(request)) {') && server.includes('let admitted = viaProxy(request);'),
+    'H the password is registered with the official authentication registry',
+    server.includes('function ensureAuthProvider') && server.includes('authentication.register({'),
   );
-  check('H the credential override is installed and removed with the rest', server.includes('const origAuthenticate') && server.includes('wrap.authentication.authenticate = wrap.origAuthenticate'));
+  check(
+    'H the provider needs the open door and the password, then yields DSH\'s owner Peer',
+    server.includes('if (entry.active !== true || !lanDoorOpen(ctx)) return undefined;') &&
+      server.includes('if (!hasLanCredential(request)) return undefined;') &&
+      server.includes('return ctx.get("connection")?.browserPeer;'),
+  );
+  check(
+    'H the provider is removed on dispose',
+    server.includes('removeAuthProvider(generation, log)') && server.includes('function removeAuthProvider('),
+  );
   check(
     'H the removed 0.2.2 connection API is not called any more',
     !server.includes('connection.requestRejection') && !server.includes('connection.browserAuth') && !server.includes('connection.authenticatedUrl'),
@@ -597,7 +631,12 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   // `directoryPicker/list` does not exist at all.
   check('H the dialog has its own listing routes', server.includes('path: "/dsh-lan/fs/list"') && server.includes('path: "/dsh-lan/fs/mkdir"'));
   check('H the filesystem routes sit behind the LAN door', (server.match(/if \(!lanFileAccess\(ctx, req, peer\)\)/g) ?? []).length === 2);
-  check('H the door accepts host / password / DSH-accepted Peer', server.includes('function lanFileAccess(ctx, req, peer)') && server.includes('if (isHostOnlyRequest(req)) return true;') && server.includes('return peer !== undefined;'));
+  check(
+    'H the door accepts host / password / DSH-accepted Peer',
+    server.includes('function lanFileAccess(ctx, req, peer)') &&
+      server.includes('if (isHostOnlyRequest(req)) return true;') &&
+      server.includes('return admission !== undefined && "peer" in admission && admission.peer !== undefined;'),
+  );
   // Every password surface must be reachable WITHOUT a DSH session (0.2.3 requires
   // a live Peer on every `required` route), and `/lanapi` must stay required.
   check('H the password surfaces are anonymous routes', (server.match(/auth: "anonymous"/g) ?? []).length === 8, String((server.match(/auth: "anonymous"/g) ?? []).length));
@@ -956,7 +995,7 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
 {
   const h = makeHarness({ bindHost: '0.0.0.0' });
   check('N applying the row patches the trust funnel', h.connection.isTrustedRequest.__dshLanPatched === true);
-  check('N applying the row patches the credential step', h.connection.authentication.authenticate.__dshLanPatched === true);
+  check('N applying the row registers the password provider', h.providers.length === 1, String(h.providers.length));
 
   // Re-applying must not stack wrappers: the guard compares the connection AND
   // the authentication service.
@@ -964,6 +1003,7 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   plugin.apply(h.ctx, {});
   h.connection.isTrustedRequest(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }));
   check('N re-applying the row does not stack wrappers', h.calls.trusted - before === 1, `calls=${h.calls.trusted - before}`);
+  check('N re-applying the row replaces rather than stacks providers', h.providers.length === 1, String(h.providers.length));
 
   for (const path of ['/dsh-lan/status', '/dsh-lan/configure', '/dsh-lan/unlock', '/dsh-lan/', '/dsh-lan/diag', '/dsh-lan/fs/list', '/dsh-lan/fs/mkdir']) {
     const route = h.routes.get(`exact ${path}`);
@@ -976,8 +1016,8 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   h.ctx.webServer.host = '127.0.0.1';
   plugin.apply(h.ctx, {});
   check(
-    'N closing the door restores both official methods',
-    h.connection.isTrustedRequest.__dshLanPatched !== true && h.connection.authentication.authenticate.__dshLanPatched !== true,
+    'N closing the door restores the official fence',
+    h.connection.isTrustedRequest.__dshLanPatched !== true,
   );
   h.dispose();
 }
@@ -1268,6 +1308,102 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   const untouched = reclaimAbandonedListeners({ owns: () => false, port: otherPort, addresses: ['127.0.0.2'] });
   check('R a listener on another address is untouched', untouched === 0 && elsewhere.listening === true, `closed=${untouched}`);
   elsewhere.close();
+}
+
+// ── S. 0.4 official password provider and the combined LAN login page ──────
+{
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
+  const loginPage = readFileSync(new URL('../lib/login.html', import.meta.url), 'utf8');
+
+  // The former mobile folder-picker takeover is retired: lan-tool occupies no
+  // directoryFlow slot, so DSH and other plugins own the picker again.
+  check(
+    'S the plugin no longer shadows any directoryFlow slot',
+    client.includes('const PICKER_HOLES = [];') && !client.includes('workspace.dialogs.directoryFlow'),
+  );
+  check(
+    'S the mobile UI setting no longer advertises the picker takeover',
+    !client.includes('新建工作区的目录选择器') && !client.includes('stops shadowing the folder picker'),
+  );
+
+  // The password is an AuthenticationProvider in the official registry.
+  const h = makeHarness({ bindHost: '0.0.0.0' });
+  await setPassword(h, 'hunter2');
+  check('S the provider is registered with the official auth registry', h.providers.length === 1, String(h.providers.length));
+  const byPassword = h.connection.authentication.authenticate(makeReq({
+    peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { cookie: 'dsh-lan-key=hunter2' },
+  }));
+  check('S the official provider authenticates a password cookie', byPassword !== OFFICIAL_ADMIT && byPassword.peer === h.browserPeer, JSON.stringify(byPassword));
+  const wrong = h.connection.authentication.authenticate(makeReq({
+    peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { cookie: 'dsh-lan-key=nope' },
+  }));
+  check('S the official provider refuses a wrong password', wrong === OFFICIAL_ADMIT, JSON.stringify(wrong));
+  h.dispose();
+  check('S the provider unregisters on dispose', h.providers.length === 0, String(h.providers.length));
+
+  check(
+    'S the login page offers password, official Token and pairing',
+    loginPage.includes('/dsh-lan/unlock') &&
+      loginPage.includes('name="token"') &&
+      loginPage.includes('dsh-device-pairing') &&
+      loginPage.includes('./pairing/client.js'),
+  );
+  check(
+    'S the login page never puts the password in a URL',
+    loginPage.includes('JSON.stringify({ password: password })') && !loginPage.includes('?password='),
+  );
+  check(
+    'S the login page accepts a full official login link as well as a raw Token',
+    loginPage.includes('searchParams.getAll("token")') && loginPage.includes('searchParams.set("token", token)'),
+  );
+  check(
+    'S a password-holding stale ?token= is stripped before official token exchange',
+    readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8').includes('request.url = stripped') &&
+      readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8').includes('{ prepend: true }'),
+  );
+
+  const page = makeHarness({ bindHost: '0.0.0.0' });
+  await setPassword(page, 'hunter2');
+  const handler = page.requestHandlers[page.requestHandlers.length - 1];
+  check('S the plugin registers a login-page interceptor', typeof handler === 'function', String(page.requestHandlers.length));
+  const runHandler = async (request) => {
+    let nextCalls = 0;
+    const response = makeRes();
+    await handler(request, response, () => { nextCalls += 1; });
+    return { response, nextCalls };
+  };
+  const anonymous = await runHandler(makeReq({ peer: REMOTE, host: '192.168.0.9:19387', proxied: true }));
+  check(
+    'S an anonymous LAN root gets the combined login page',
+    anonymous.response.statusCode === 401 &&
+      String(anonymous.response.headers['content-type'] ?? '').startsWith('text/html') &&
+      anonymous.response.body.includes('dsh-device-pairing'),
+    String(anonymous.response.statusCode),
+  );
+  check('S the interceptor serves the page without calling next', anonymous.nextCalls === 0, String(anonymous.nextCalls));
+  const authenticated = await runHandler(makeReq({
+    peer: REMOTE, host: '192.168.0.9:19387', proxied: true, headers: { cookie: 'dsh-lan-key=hunter2' },
+  }));
+  check(
+    'S a password-holding LAN root passes to official DSH',
+    authenticated.nextCalls === 1 && authenticated.response.statusCode === 0,
+    `${authenticated.nextCalls}/${authenticated.response.statusCode}`,
+  );
+  const loopback = await runHandler(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }));
+  check(
+    'S the local loopback host keeps the official login page',
+    loopback.nextCalls === 1 && loopback.response.statusCode === 0,
+    `${loopback.nextCalls}/${loopback.response.statusCode}`,
+  );
+  const tokenUrl = await runHandler(makeReq({
+    peer: REMOTE, host: '192.168.0.9:19387', proxied: true, url: '/?token=abc',
+  }));
+  check('S official token exchange requests pass through', tokenUrl.nextCalls === 1 && tokenUrl.response.statusCode === 0, `${tokenUrl.nextCalls}/${tokenUrl.response.statusCode}`);
+  const qrUrl = await runHandler(makeReq({
+    peer: REMOTE, host: '192.168.0.9:19387', proxied: true, url: '/?login=qr',
+  }));
+  check('S official QR login requests pass through', qrUrl.nextCalls === 1 && qrUrl.response.statusCode === 0, `${qrUrl.nextCalls}/${qrUrl.response.statusCode}`);
+  page.dispose();
 }
 
 console.log(`PASS ${ok.length} / ${ok.length + fails.length}`);

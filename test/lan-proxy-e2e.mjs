@@ -439,9 +439,9 @@ boot(env, async (local, hostCookie, stop) => {
 
 		// 3 ── the gate, seen from the LAN
 		const bare = await step(`${lanBase}/`);
-		check("3 LAN bare / → landing redirect", bare.status === 302 && bare.location === "/dsh-lan/", `${String(bare.status)} ${String(bare.location)}`);
+		check("3 LAN bare / → combined login page", bare.status === 401 && bare.body.includes("dsh-device-pairing"), `${String(bare.status)} ${bare.body.slice(0, 60)}`);
 		const api = await step(`${lanBase}/api/session`);
-		check("3 LAN /api without a credential → 403", api.status === 403, String(api.status));
+		check("3 LAN /api without a credential → 401", api.status === 401, String(api.status));
 		const landing = await step(`${lanBase}/dsh-lan/`);
 		check("3 landing page is served through the proxy", landing.status === 200 && landing.body.includes("<"), `${String(landing.status)} ${landing.body.slice(0, 40)}`);
 		check("3 the landing page no longer calls a mint endpoint", !landing.body.includes("/dsh-lan/mint"), landing.body.slice(0, 80));
@@ -583,8 +583,8 @@ boot(env, async (local, hostCookie, stop) => {
 		// password-holding client gets the app and everyone else gets the form.
 		const staleNoCookie = await step(`${lanBase}/?token=stale-token-from-another-run`);
 		check(
-			"5 a stale token URL without a credential lands on the password page",
-			staleNoCookie.status === 302 && staleNoCookie.location === "/dsh-lan/",
+			"5 a stale token URL without a credential is refused by the official token exchange",
+			staleNoCookie.status === 401,
 			`${String(staleNoCookie.status)} ${String(staleNoCookie.location)}`
 		);
 		const staleWithCookie = await step(`${lanBase}/?token=stale-token-from-another-run`, { headers: { cookie } });

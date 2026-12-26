@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>登录 DeepSeek Harness</title>
+<style>
+:root{color-scheme:dark}
+html,body{min-height:100%;margin:0}
+body{background:rgba(10,12,16,.96);display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;font:14px/1.55 -apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;color:#e6e9ef}
+.page{width:100%;max-width:420px}
+.card{background:#171a21;border:1px solid #2a2f3a;border-radius:16px;padding:24px;box-sizing:border-box}
+h1{font-size:20px;font-weight:700;text-align:center;margin:0}
+.description{color:#9aa3b2;font-size:13px;text-align:center;margin:6px 0 20px}
+.methods{display:grid;gap:16px}
+.methods>*{box-sizing:border-box;margin:0;padding:24px;border:1px solid #2a2f3a;border-radius:12px;background:#1b1f27}
+form{display:flex;flex-direction:column;gap:12px}
+h2{font-size:16px;font-weight:600;margin:0}
+.hint{color:#9aa3b2;font-size:13px;margin:0}
+input[type=password]{font:inherit;color:inherit;background:#0f1117;border:1px solid #2a2f3a;border-radius:10px;padding:11px 12px;outline:none}
+input[type=password]:focus{border-color:#4c8dff}
+label{display:flex;align-items:center;gap:8px;color:#9aa3b2;font-size:13px}
+button{font:inherit;border:none;border-radius:10px;padding:11px;background:#4c8dff;color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+.error{color:#e5534b;font-size:13px;min-height:16px;margin:0;text-align:center}
+.dsh-lan-mobile-ui .methods>*{padding:18px}
+.dsh-lan-mobile-ui input[type=password],.dsh-lan-mobile-ui button{min-height:44px;font-size:16px}
+</style>
+</head>
+<body>
+<main class="page">
+<section class="card">
+<h1>登录 DeepSeek Harness</h1>
+<p class="description">选择一种方式登录。局域网口令由主机在「设置 → 局域网访问」中设置。</p>
+<div class="methods">
+<form id="password-form">
+<h2>访问口令</h2>
+<p class="hint">输入主机设置的局域网访问口令。</p>
+<input id="pw" type="password" placeholder="访问口令" autocomplete="current-password" required>
+<label><input id="remember" type="checkbox"> 记住口令（仅保存在本机浏览器）</label>
+<p id="pw-error" class="error" role="alert"></p>
+<button id="pw-submit" type="submit">用口令进入</button>
+</form>
+<form id="token-form" action="./" method="get">
+<h2>登录 Token 或链接</h2>
+<p class="hint">在已登录设备的「设置 → 远程连接」中复制登录链接，粘贴到下方。</p>
+<input id="token" type="password" name="token" placeholder="Token 或完整登录链接" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+<p id="token-error" class="error" role="alert"></p>
+<button type="submit">用 Token 登录</button>
+</form>
+<dsh-device-pairing><noscript><p class="hint">启用 JavaScript 后可使用设备配对。</p></noscript></dsh-device-pairing>
+</div>
+</section>
+</main>
+<script defer src="./pairing/client.js"></script>
+<script>
+(function () {
+	// The settings switch controls this plugin's own login surface too; start
+	// with the mobile-friendly default and let the stored choice correct it.
+	document.body.classList.add("dsh-lan-mobile-ui");
+	window.fetch("/dsh-lan/status", { cache: "no-store" }).then(function (response) {
+		return response.ok ? response.json() : null;
+	}).then(function (data) {
+		if (data && data.mobileUi === false) document.body.classList.remove("dsh-lan-mobile-ui");
+	}).catch(function () {});
+	var KEY_STORAGE = "dsh-lan-key";
+	var COOKIE_NAME = "dsh-lan-key";
+	var form = document.getElementById("password-form");
+	var input = document.getElementById("pw");
+	var remember = document.getElementById("remember");
+	var error = document.getElementById("pw-error");
+	var button = document.getElementById("pw-submit");
+	var tokenForm = document.getElementById("token-form");
+	var tokenInput = document.getElementById("token");
+	var tokenError = document.getElementById("token-error");
+	function setStoredKey(key, keep) {
+		window.localStorage.removeItem(KEY_STORAGE);
+		window.sessionStorage.removeItem(KEY_STORAGE);
+		try { (keep ? window.localStorage : window.sessionStorage).setItem(KEY_STORAGE, key); } catch (e) {}
+		document.cookie = COOKIE_NAME + "=" + encodeURIComponent(key) + "; Path=/";
+	}
+	function postUnlock(password) {
+		return window.fetch("/dsh-lan/unlock", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ password: password })
+		}).then(function (response) {
+			return response.json().then(function (data) { return response.ok && data.ok === true; });
+		}).catch(function () { return false; });
+	}
+	function attempt() {
+		var value = input.value;
+		if (!value) { error.textContent = "请输入访问口令"; return; }
+		button.disabled = true;
+		error.textContent = "";
+		postUnlock(value).then(function (ok) {
+			if (!ok) {
+				error.textContent = "口令错误";
+				button.disabled = false;
+				input.select();
+				return;
+			}
+			setStoredKey(value, remember.checked);
+			window.location.replace("/");
+		});
+	}
+	form.addEventListener("submit", function (event) { event.preventDefault(); attempt(); });
+	tokenForm.addEventListener("submit", function (event) {
+		event.preventDefault();
+		var token = tokenInput.value.trim();
+		if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+			try {
+				var values = new URL(token).searchParams.getAll("token");
+				token = values.length === 1 ? values.join("") : "";
+			} catch (e) {
+				token = "";
+			}
+		}
+		if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+			tokenError.textContent = "Token 无效或已过期";
+			tokenInput.focus();
+			return;
+		}
+		var target = new URL(tokenForm.action, window.location.href);
+		target.searchParams.set("token", token);
+		tokenError.textContent = "";
+		window.fetch(target.href, { method: "GET", credentials: "same-origin", cache: "no-store", redirect: "follow" })
+			.then(function (response) {
+				if (response.status === 200) window.location.replace("/");
+				else tokenError.textContent = "Token 无效或已过期";
+			})
+			.catch(function () { tokenError.textContent = "登录失败，请重试"; });
+	});
+})();
+</script>
+</body>
+</html>

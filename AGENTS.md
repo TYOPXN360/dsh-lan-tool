@@ -4,6 +4,8 @@
 
 当前基线：**dsh-lan-tool 1.9.3 ↔ DeepSeek Harness 桌面版 0.2.3 线**（`>=0.2.3-alpha.1 <0.2.4-0`；逐文件核对的是 0.2.3-alpha.2；`runtime.json` 的 `desktopVersion` 可能滞后，以 `app.asar` 内 `dsh/package.json` 的 `version` 为准；2026-11-24 实测 runtime.json 仍写 0.2.2-rc.3，而 asar 已是 `0.2.3-alpha.2`）。本文件的运行时事实均已在 0.2.3-alpha.2 的 `app.asar` 内逐文件核对，括号里给的是 asar 内路径（以 `dsh/node_modules/` 开头）。**0.2.0-rc.2 → 0.2.1-rc.2 的破坏性变更见 §3.5（那一条改了整个局域网实现方式）；0.2.2-rc.3 → 0.2.3-alpha.2 的认证重构（整个门禁换了落点）见 §3.6 与 §7 的 1.8.0 条。**
 
+> **1.10.0 架构变更（DSH 0.4.0-alpha.1）**：LAN 代理现在是透明转发（不再在代理层做口令门，也不再剥 `?token=`）；密码通过官方 `connection:authentication.register()` 注册为 `AuthenticationProvider`（不再 patch `authentication.authenticate`），Provider 验证后返回 `connection.browserPeer`；LAN 匿名根页面由 `webserver/request` 拦截并换成包含密码卡片 + 官方 Token 表单 + 官方配对元素的 `lib/login.html`；`isTrustedRequest` 的 proxy-stamp 围栏仍在。目录选择器接管已停用（`PICKER_HOLES = []`），因此不再占用任何 `directoryFlow` slot；若要让官方 auto picker 在 loopback 绑定下选择 browse，需要配置非回环 `connection.trustedHosts`。下方 §3.6/§4/§6/§7 中旧的“代理 302 到落地页”“patch authenticate”“剥 token”等描述属于 1.9.x 历史，以本注记和代码为准。
+
 ---
 
 ## 1. 项目定位与文件地图
